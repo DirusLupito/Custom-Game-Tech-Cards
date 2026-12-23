@@ -1,12 +1,12 @@
 {
   "context": "server",
   "identifier": "com.pa.diruslupus.customgametech",
-  "display_name": "Custom Game Tech Companion",
-  "description": "Server-distributed UI companion for manually patched Custom Game Tech servers. Ships the custom lobby tech-card UI files to clients.",
+  "display_name": "Custom Game Tech Cards",
+  "description": "Allows you to use Galactic War tech cards in custom games!",
   "author": "diruslupus",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "build": "124627",
-  "date": "2026-06-13",
+  "date": "2026-12-22",
   "signature": "not yet implemented",
   "priority": 100,
   "scenes": {
