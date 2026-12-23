@@ -191,6 +191,27 @@ server.uuid = function () {
     return uuid;
 };
 
+// Given a message from the lobby owner, authorize the mod upload
+// and return the auth token if successful. Otherwise, return am error.
+exports.authorizeModUpload = function(msg, creatorId) {
+    var response = server.respond(msg);
+    if (msg.client.id !== creatorId) {
+        return response.fail("Mod data can only be provided by lobby creator");
+    }
+
+    var mods = server.getMods();
+    if (!mods || !mods.auth_token || !_.isArray(mods.mounted_mods)) {
+        console.error("Server did not provide the mod list and upload token.");
+        return response.fail("Mod upload unavailable");
+    }
+    if (mods.mounted_mods.length > 0) {
+        return response.fail("Mod data is already mounted");
+    }
+
+    response.succeed({ auth_token: mods.auth_token });
+    return mods.auth_token;
+};
+
 server.getModsPayload = function() {
     var mods = server.getMods();
 

@@ -103,6 +103,7 @@ table {
     max-width: 1500px;
     margin: -15px 0px 0px 0px;
     border-image: url('coui://ui/main/game/new_game/img/panel_std.png') 29 53 53 29 fill;
+    border-style: solid;
     border-width: 29px 53px 53px 29px;
     position: relative;
 }
@@ -867,6 +868,7 @@ table.game_settings tr:first-child .section .section_header {
     height: 100%;
     width: 100%;
     border-image: url('coui://ui/main/game/new_game/img/panel_secondary.png') 33 46 46 33 fill;
+    border-style: solid;
     border-width: 33px 46px 46px 33px;
     position: absolute;
 }
@@ -885,6 +887,7 @@ table.game_settings tr:first-child .section .section_header {
     margin: 0px 0px -18px -7px;
     border-width: 14px 38px 43px 22px;
     border-image: url(img/ctrl_team.png) 14 38 43 22 fill;
+    border-style: solid;
 }
 
 .army-button {
@@ -1097,6 +1100,15 @@ input[type=number]::-webkit-outer-spin-button {
     margin-bottom: 6px;
 }
 
+/* A slot's colour picker floats inside it and ends below the army card's table cell,
+   which the slots' negative margins pull up. Chromium 40 left a float that its own
+   block contained out of the cell's height; newer Chromium counts it, making each
+   card 14-17 px taller (#760). Containing the floats per slot keeps the cell at its
+   in-flow height. Chromium 40 ignores flow-root, so its layout is unchanged. */
+.one-army .one-slot {
+    display: flow-root;
+}
+
 .one-empty {
     margin-right: 185px;
     margin-bottom: 5px;
@@ -1148,6 +1160,7 @@ input[type=number]::-webkit-outer-spin-button {
 
 .slot-player {
     border-image: url(img/ctrl_user.png) 0 17 53 17;
+    border-style: solid;
     border-width: 0 17px 53px 17px;
     margin: 0px 0px 0px 86px;
     height: 38px;
@@ -1157,15 +1170,18 @@ input[type=number]::-webkit-outer-spin-button {
 
     .slot-player.active {
         border-image: url(img/ctrl_user_active.png) 0 17 53 17;
+        border-style: solid;
     }
 
     .slot-player.empty {
         border-image: url(img/ctrl_user_slot.png) 0 17 53 17;
+        border-style: solid;
         margin-left: -5px;
     }
 
     .slot-player.ready {
         border-image: url(img/ctrl_user_locked.png) 0 17 53 17;
+        border-style: solid;
     }
 
 .slot-player-commander
@@ -1804,6 +1820,7 @@ input[type=number]::-webkit-outer-spin-button {
 .devmode-button {
     padding: 4px;
     border-image: url('coui://ui/main/game/new_game/img/panel_devmode.png') 8 32 36 12 fill;
+    border-style: solid;
     border-width: 8px 32px 36px 12px;
     float: left;
 }

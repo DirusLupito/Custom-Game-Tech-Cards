@@ -45,6 +45,7 @@ function LobbyModel(creator, launchContext) {
     self.isSingleplayerGW = !self.campaignActive;
     self.requiredClientModIdentifiers = [];
     self.requiredClientModNamesById = {};
+    self.requiredClientModVersionsById = {};
     self.requiredClientModsPublished = false;
     self.pendingManifestTimeoutByClientId = {};
     self.pendingSelfDisconnectTimeoutByClientId = {};
@@ -66,8 +67,6 @@ function LobbyModel(creator, launchContext) {
             self.beaconSettings.tag = launchSettings.tag;
         if (_.isBoolean(launchSettings.public))
             self.beaconSettings.public = launchSettings.public;
-        if (_.has(launchSettings, 'friends'))
-            self.beaconSettings.friends = !!launchSettings.friends;
         if (_.has(launchSettings, 'hidden'))
             self.beaconSettings.hidden = !!launchSettings.hidden;
     }
@@ -75,17 +74,11 @@ function LobbyModel(creator, launchContext) {
     self.applyLaunchAccessControl = function() {
         var access = self.launchContext.access || {};
 
-        // Rehydrate campaign lobby access settings (password/whitelist/blacklist)
+        // Rehydrate campaign lobby access settings (password/blacklist)
         // so gw_lobby and its beacon continue to mirror gw_campaign visibility.
         bouncer.setPassword(_.isString(access.password) ? access.password : '');
         bouncer.clearWhitelist();
         bouncer.clearBlacklist();
-
-        if (_.isArray(access.friends)) {
-            _.forEach(access.friends, function(id) {
-                bouncer.addPlayerToWhitelist(id);
-            });
-        }
 
         if (_.isArray(access.blocked)) {
             _.forEach(access.blocked, function(id) {
@@ -139,11 +132,36 @@ function LobbyModel(creator, launchContext) {
         return normalizedNames;
     };
 
-    self.setRequiredClientModsData = function(requiredIdentifiers, requiredNamesById, published) {
+    self.normalizeClientModVersion = function(version) {
+        if (_.isUndefined(version) || version === null)
+            return '';
+
+        return String(version).trim();
+    };
+
+    self.normalizeClientModVersionsById = function(versionsById, identifiers) {
+        var normalizedVersions = {};
+        _.forEach(identifiers || [], function(identifier) {
+            normalizedVersions[identifier] = '';
+        });
+
+        _.forIn(versionsById || {}, function(version, key) {
+            var normalizedIdentifier = self.normalizeClientModIdentifier(key);
+            if (!normalizedIdentifier || identifiers.indexOf(normalizedIdentifier) === -1)
+                return;
+
+            normalizedVersions[normalizedIdentifier] = self.normalizeClientModVersion(version);
+        });
+
+        return normalizedVersions;
+    };
+
+    self.setRequiredClientModsData = function(requiredIdentifiers, requiredNamesById, requiredVersionsById, published) {
         if (!self.campaignActive) {
             console.log('[GW COOP] MOD CHECK [gw_lobby] campaign inactive; clearing required client mod list');
             self.requiredClientModIdentifiers = [];
             self.requiredClientModNamesById = {};
+            self.requiredClientModVersionsById = {};
             self.requiredClientModsPublished = false;
             self.clientManifestValidatedByClientId = {};
             self.clearAllPendingManifestTimeouts();
@@ -151,21 +169,67 @@ function LobbyModel(creator, launchContext) {
         }
 
         var previousRequiredIdentifiers = _.clone(self.requiredClientModIdentifiers);
+        var previousRequiredVersionsById = _.cloneDeep(self.requiredClientModVersionsById);
         var previousPublished = self.requiredClientModsPublished;
         self.requiredClientModIdentifiers = self.normalizeClientModIdentifiers(requiredIdentifiers);
         self.requiredClientModNamesById = self.normalizeClientModNamesById(requiredNamesById, self.requiredClientModIdentifiers);
+        self.requiredClientModVersionsById = self.normalizeClientModVersionsById(requiredVersionsById, self.requiredClientModIdentifiers);
         self.requiredClientModsPublished = !!published;
 
-        if (previousPublished !== self.requiredClientModsPublished || !_.isEqual(previousRequiredIdentifiers, self.requiredClientModIdentifiers)) {
+        if (previousPublished !== self.requiredClientModsPublished
+                || !_.isEqual(previousRequiredIdentifiers, self.requiredClientModIdentifiers)
+                || !_.isEqual(previousRequiredVersionsById, self.requiredClientModVersionsById)) {
             self.clientManifestValidatedByClientId = {};
         }
 
         console.log('[GW COOP] MOD CHECK [gw_lobby] required_identifiers=' + JSON.stringify(self.requiredClientModIdentifiers)
+            + ' required_versions=' + JSON.stringify(self.requiredClientModVersionsById)
             + ' published=' + self.requiredClientModsPublished);
 
         if (!self.requiredClientModsPublished) {
             self.clearAllPendingManifestTimeouts();
         }
+    };
+
+    self.getRequiredClientModsForBeacon = function() {
+        var identifiers = _.clone(self.requiredClientModIdentifiers || []);
+        var names = _.map(identifiers, function(identifier) {
+            return self.requiredClientModNamesById[identifier] || identifier;
+        });
+
+        return {
+            names: names,
+            identifiers: identifiers
+        };
+    };
+
+    self.getBeaconModsData = function(serverModsData, requiredClientModsData) {
+        var names = [];
+        var identifiers = [];
+        var seen = {};
+
+        var addMod = function(name, identifier) {
+            var key = self.normalizeClientModIdentifier(identifier) || (_.isString(name) ? name.toLowerCase() : '');
+            if (!key || seen[key])
+                return;
+
+            seen[key] = true;
+            names.push(name || identifier);
+            identifiers.push(identifier);
+        };
+
+        _.forEach(serverModsData.identifiers || [], function(identifier, index) {
+            addMod((serverModsData.names || [])[index], identifier);
+        });
+
+        _.forEach(requiredClientModsData.identifiers || [], function(identifier, index) {
+            addMod((requiredClientModsData.names || [])[index], identifier);
+        });
+
+        return {
+            names: names,
+            identifiers: identifiers
+        };
     };
 
     self.clearPendingManifestTimeout = function(clientId) {
@@ -203,7 +267,19 @@ function LobbyModel(creator, launchContext) {
         self.pendingSelfDisconnectTimeoutByClientId = {};
     };
 
-    self.buildMissingRequiredModsReason = function(missingIdentifiers, extraIdentifiers, extraNamesById) {
+    self.buildClientModVersionMismatchLabels = function(versionMismatchIdentifiers, activeVersionsById) {
+        return _.map(versionMismatchIdentifiers || [], function(identifier) {
+            var displayName = self.requiredClientModNamesById && self.requiredClientModNamesById[identifier];
+            var label = (_.isString(displayName) && displayName.length)
+                ? displayName
+                : identifier;
+
+            return label + ' host=' + (self.requiredClientModVersionsById[identifier] || '<none>')
+                + ' local=' + (activeVersionsById && activeVersionsById[identifier] || '<none>');
+        });
+    };
+
+    self.buildMissingRequiredModsReason = function(missingIdentifiers, extraIdentifiers, extraNamesById, versionMismatchIdentifiers, activeVersionsById) {
         var parts = [];
 
         if (missingIdentifiers && missingIdentifiers.length) {
@@ -228,6 +304,12 @@ function LobbyModel(creator, launchContext) {
             }).join(', '));
         }
 
+        if (versionMismatchIdentifiers && versionMismatchIdentifiers.length) {
+            parts.push('different version ' + _.map(self.buildClientModVersionMismatchLabels(versionMismatchIdentifiers, activeVersionsById), function(label) {
+                return '[' + label + ']';
+            }).join(', '));
+        }
+
         if (!parts.length) {
             return 'Client mod mismatch [client did not report active GW-affecting client mods]';
         }
@@ -235,19 +317,20 @@ function LobbyModel(creator, launchContext) {
         return 'Client mod mismatch: ' + parts.join('; ');
     };
 
-    self.notifyClientMissingRequiredMods = function(client, missingIdentifiers, extraIdentifiers, extraNamesById) {
+    self.notifyClientMissingRequiredMods = function(client, missingIdentifiers, extraIdentifiers, extraNamesById, versionMismatchIdentifiers, activeVersionsById) {
         if (!client || !client.connected) {
             return;
         }
 
         var normalizedExtraNamesById = self.normalizeClientModNamesById(extraNamesById, extraIdentifiers || []);
-        var rejectReason = self.buildMissingRequiredModsReason(missingIdentifiers, extraIdentifiers, normalizedExtraNamesById);
+        var rejectReason = self.buildMissingRequiredModsReason(missingIdentifiers, extraIdentifiers, normalizedExtraNamesById, versionMismatchIdentifiers, activeVersionsById);
 
         self.clearPendingSelfDisconnectTimeout(client.id);
 
         console.log('[GW COOP] MOD CHECK [gw_lobby] notifying client=' + client.id
             + ' missing=' + JSON.stringify(missingIdentifiers)
             + ' extra=' + JSON.stringify(extraIdentifiers)
+            + ' version_mismatch=' + JSON.stringify(versionMismatchIdentifiers)
             + ' reason="' + rejectReason + '"');
 
         client.message({
@@ -256,9 +339,12 @@ function LobbyModel(creator, launchContext) {
                 reason: rejectReason,
                 missing_identifiers: _.clone(missingIdentifiers || []),
                 extra_identifiers: _.clone(extraIdentifiers || []),
+                version_mismatch_identifiers: _.clone(versionMismatchIdentifiers || []),
                 required_identifiers: _.clone(self.requiredClientModIdentifiers),
                 required_names_by_id: _.cloneDeep(self.requiredClientModNamesById),
-                extra_names_by_id: _.cloneDeep(normalizedExtraNamesById)
+                required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
+                extra_names_by_id: _.cloneDeep(normalizedExtraNamesById),
+                active_required_versions_by_id: _.cloneDeep(activeVersionsById || {})
             }
         });
 
@@ -297,7 +383,8 @@ function LobbyModel(creator, launchContext) {
             message_type: 'request_client_mod_manifest',
             payload: {
                 required_identifiers: self.requiredClientModIdentifiers,
-                required_names_by_id: self.requiredClientModNamesById
+                required_names_by_id: self.requiredClientModNamesById,
+                required_versions_by_id: self.requiredClientModVersionsById
             }
         });
 
@@ -349,8 +436,6 @@ function LobbyModel(creator, launchContext) {
                 self.beaconSettings.tag = settings.tag;
             if (_.isBoolean(settings.public))
                 self.beaconSettings.public = settings.public;
-            if (_.has(settings, 'friends'))
-                self.beaconSettings.friends = !!settings.friends;
             if (_.has(settings, 'hidden'))
                 self.beaconSettings.hidden = !!settings.hidden;
             if (_.isFinite(settings.max_clients) && settings.max_clients > 0)
@@ -425,6 +510,9 @@ function LobbyModel(creator, launchContext) {
             console.log('[GW COOP] Waiting for all clients to mount GW config before start');
     };
 
+    var steamIdBeaconRetryPending = false;
+    var steamIdBeaconRetryStopped = false;
+
     self.updateBeacon = function() {
         // Never publish or update GW beacons for single-player sessions.
         // This prevents solo campaigns from being exposed as joinable lobbies.
@@ -433,10 +521,24 @@ function LobbyModel(creator, launchContext) {
             return;
         }
 
-        // Likewise, even if it is published, but set to either private or friends-only without a friends list, 
-        // the beacon would be useless, so we don't publish in that case either.
-        var hasFriendsList = bouncer.getWhitelist().length > 0;
-        var publish = !self.beaconSettings.hidden && (self.beaconSettings.public || hasFriendsList);
+        // Steam-enabled games must not advertise until Steam has assigned the
+        // server's P2P identity, or joining clients would try to connect to an
+        // unroutable placeholder ID. Retry until the ID arrives.
+        if (server.steam_networking_enabled && !server.steam_id) {
+            server.beacon = null;
+            if (!steamIdBeaconRetryPending) {
+                steamIdBeaconRetryPending = true;
+                _.delay(function() {
+                    steamIdBeaconRetryPending = false;
+                    if (!steamIdBeaconRetryStopped)
+                        self.updateBeacon();
+                }, 1000);
+            }
+            return;
+        }
+
+        // Private co-op GW battle lobbies are intentionally omitted from the beacon.
+        var publish = !self.beaconSettings.hidden && self.beaconSettings.public;
         if (!publish) {
             server.beacon = null;
             return;
@@ -445,10 +547,16 @@ function LobbyModel(creator, launchContext) {
         console.log('Updating beacon');
         var connectedClients = _.filter(server.clients, function(client) { return client.connected; });
         var modsData = server.getModsForBeacon();
+        var requiredClientModsData = self.getRequiredClientModsForBeacon();
+        var beaconModsData = self.getBeaconModsData(modsData, requiredClientModsData);
         var config = self.config();
         var gameSystem = (config && config.system)
             ? utils.getMinimalSystemDescription(config.system)
             : { planets: [] };
+
+        if (_.isString(gameSystem.name)) {
+            gameSystem.name = gameSystem.name.replace('!LOC:', '');
+        }
 
         console.log('Connected clients: ' + connectedClients.length);
         server.beacon = {
@@ -462,8 +570,8 @@ function LobbyModel(creator, launchContext) {
             spectators: 0,
             max_spectators: 0,
             mode: 'GalacticWar',
-            mod_names: modsData.names,
-            mod_identifiers: modsData.identifiers,
+            mod_names: beaconModsData.names,
+            mod_identifiers: beaconModsData.identifiers,
             cheat_config: main.cheats,
             player_names: _.map(connectedClients, function(client) { return client.name; }),
             spectator_names: [],
@@ -759,6 +867,9 @@ function LobbyModel(creator, launchContext) {
                 else if (entry.army && _.isString(entry.army.commander))
                     playerConfig.commander = entry.army.commander;
 
+                // Fixes a bug where the commander icon for the player's
+                // commander does not show up in the planet list.
+                entry.slot.commander = playerConfig.commander;
                 players[client.id] = playerConfig;
             }
             else {
@@ -957,10 +1068,12 @@ function LobbyModel(creator, launchContext) {
 
             var payload = msg.payload || {};
             console.log('[GW COOP] MOD CHECK [gw_lobby] host set_required_client_mods from=' + msg.client.id + ' payload=' + JSON.stringify(payload));
-            self.setRequiredClientModsData(payload.required_identifiers, payload.required_names_by_id, true);
+            self.setRequiredClientModsData(payload.required_identifiers, payload.required_names_by_id, payload.required_versions_by_id, true);
+            self.updateBeacon();
             self.requestConnectedClientManifests('host_published_required_mods');
             response.succeed({
                 required_identifiers: self.requiredClientModIdentifiers,
+                required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
                 required_client_mods_published: self.requiredClientModsPublished
             });
         },
@@ -973,17 +1086,20 @@ function LobbyModel(creator, launchContext) {
             var activeIdentifiers = self.normalizeClientModIdentifiers(msg.payload && msg.payload.active_identifiers);
             var activeRequiredIdentifiers;
             var activeRequiredNamesById;
+            var activeRequiredVersionsById;
             var manifestMalformed = false;
 
             if (msg.payload && _.isArray(msg.payload.active_required_identifiers)) {
                 activeRequiredIdentifiers = self.normalizeClientModIdentifiers(msg.payload.active_required_identifiers);
                 activeRequiredNamesById = self.normalizeClientModNamesById(msg.payload.active_required_names_by_id, activeRequiredIdentifiers);
+                activeRequiredVersionsById = self.normalizeClientModVersionsById(msg.payload.active_required_versions_by_id, activeRequiredIdentifiers);
             }
             else {
                 manifestMalformed = true;
                 console.log('[GW COOP] MOD CHECK [gw_lobby] malformed manifest from client=' + msg.client.id + '; active_required_identifiers missing');
                 activeRequiredIdentifiers = [];
                 activeRequiredNamesById = {};
+                activeRequiredVersionsById = {};
             }
 
             var missingIdentifiers = _.filter(self.requiredClientModIdentifiers, function(identifier) {
@@ -992,31 +1108,40 @@ function LobbyModel(creator, launchContext) {
             var extraIdentifiers = _.filter(activeRequiredIdentifiers, function(identifier) {
                 return self.requiredClientModIdentifiers.indexOf(identifier) === -1;
             });
+            var versionMismatchIdentifiers = _.filter(self.requiredClientModIdentifiers, function(identifier) {
+                return activeRequiredIdentifiers.indexOf(identifier) !== -1
+                    && self.requiredClientModVersionsById[identifier] !== activeRequiredVersionsById[identifier];
+            });
 
             console.log('[GW COOP] MOD CHECK [gw_lobby] manifest from client=' + msg.client.id
                 + ' active=' + JSON.stringify(activeIdentifiers)
                 + ' active_required=' + JSON.stringify(activeRequiredIdentifiers)
+                + ' active_versions=' + JSON.stringify(activeRequiredVersionsById)
                 + ' missing=' + JSON.stringify(missingIdentifiers)
                 + ' extra=' + JSON.stringify(extraIdentifiers)
+                + ' version_mismatch=' + JSON.stringify(versionMismatchIdentifiers)
                 + ' malformed=' + manifestMalformed
                 + ' required=' + JSON.stringify(self.requiredClientModIdentifiers));
 
             self.clearPendingManifestTimeout(msg.client.id);
 
-            if (manifestMalformed || missingIdentifiers.length || extraIdentifiers.length) {
-                var rejectReason = self.buildMissingRequiredModsReason(missingIdentifiers, extraIdentifiers, activeRequiredNamesById);
+            if (manifestMalformed || missingIdentifiers.length || extraIdentifiers.length || versionMismatchIdentifiers.length) {
+                var rejectReason = self.buildMissingRequiredModsReason(missingIdentifiers, extraIdentifiers, activeRequiredNamesById, versionMismatchIdentifiers, activeRequiredVersionsById);
                 self.clientManifestValidatedByClientId[msg.client.id] = false;
                 response.succeed({
                     missing: missingIdentifiers,
                     missing_identifiers: missingIdentifiers,
                     extra_identifiers: extraIdentifiers,
+                    version_mismatch_identifiers: versionMismatchIdentifiers,
                     reason: rejectReason,
                     required_identifiers: _.clone(self.requiredClientModIdentifiers),
                     required_names_by_id: _.cloneDeep(self.requiredClientModNamesById),
+                    required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
                     extra_names_by_id: _.cloneDeep(activeRequiredNamesById),
+                    active_required_versions_by_id: _.cloneDeep(activeRequiredVersionsById),
                     requires_acknowledgement: true
                 });
-                self.notifyClientMissingRequiredMods(msg.client, missingIdentifiers, extraIdentifiers, activeRequiredNamesById);
+                self.notifyClientMissingRequiredMods(msg.client, missingIdentifiers, extraIdentifiers, activeRequiredNamesById, versionMismatchIdentifiers, activeRequiredVersionsById);
                 return;
             }
 
@@ -1029,6 +1154,7 @@ function LobbyModel(creator, launchContext) {
                     message_type: 'all_client_mods_match',
                     payload: {
                         required_identifiers: _.clone(self.requiredClientModIdentifiers),
+                        required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
                         required_client_mods_published: self.requiredClientModsPublished
                     }
                 });
@@ -1061,6 +1187,7 @@ function LobbyModel(creator, launchContext) {
         self.setRequiredClientModsData(
             launchRequiredMods.required_identifiers,
             launchRequiredMods.required_names_by_id,
+            launchRequiredMods.required_versions_by_id,
             !!launchRequiredMods.required_client_mods_published);
 
         self.updateBeacon();
@@ -1087,6 +1214,7 @@ function LobbyModel(creator, launchContext) {
     };
 
     self.exit = function() {
+        steamIdBeaconRetryStopped = true;
         _.forEachRight(cleanup, function (c) { c(); });
         cleanup = [];
         self.clearAllPendingManifestTimeouts();

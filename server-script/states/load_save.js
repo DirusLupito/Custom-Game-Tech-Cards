@@ -24,6 +24,12 @@ var file_overrides = false;
 var config;
 var fileCheckTimeout;
 
+/* set when the server refused the save (#1248): a reason from
+   libs/pasim/save_load_time.h, e.g. 'saved_before_landing' */
+var loadError;
+var loadErrorExitTimeout;
+var LOAD_ERROR_EXIT_SECONDS = 60;
+
 /* expected for playing_shared */
 var client_state = {
     armies: [],
@@ -60,8 +66,25 @@ var PLAYER_CONNECT_MINUTES = 10;
 
 _.assign(module, require('states/playing_shared').import(module));
 
+function refuseLoad(client) {
+    console.log('Telling client ' + client.id + ' the save cannot be loaded: ' + loadError);
+    client.message({
+        message_type: 'load_save_failed',
+        payload: { reason: loadError }
+    });
+    /* give the message time to arrive, then go */
+    clearTimeout(loadErrorExitTimeout);
+    loadErrorExitTimeout = setTimeout(function () { server.exit(); }, 2000);
+}
+
 function playerMsg_heartbeat(msg) {
     var response = server.respond(msg);
+
+    if (loadError) {
+        refuseLoad(msg.client);
+        response.succeed();
+        return;
+    }
 
 // if replay is fully loaded then send mods info if not already sent
 
@@ -256,6 +279,15 @@ function loadSave() {
      // Fully initialize server/sim
     console.log("Loading Save [", saveFileName, "]  [", saveTime, "]");
     var playing_data = server.loadSave(saveFileName, saveTime);
+    if (playing_data && playing_data.load_error) {
+        loadError = playing_data.load_error;
+        console.error("Load Save refused: " + loadError);
+        content_manager.setContentPending(false);
+        /* a client that connected first hears on its next heartbeat; with none, exit after a while */
+        loadErrorExitTimeout = setTimeout(function () { server.exit(); }, LOAD_ERROR_EXIT_SECONDS * 1000);
+        _.forEach(server.clients, refuseLoad);
+        return;
+    }
     console.log("Load Save complete.");
     if (playing_data.required_content)
         content_manager.setRequiredContent(playing_data.required_content);

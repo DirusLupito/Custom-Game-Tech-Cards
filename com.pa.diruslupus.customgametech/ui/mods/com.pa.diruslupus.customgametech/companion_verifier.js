@@ -2,7 +2,7 @@
     var MOD_TAG = '[CustomGameTechCompanion]';
 
     var sceneName = function() {
-        var match = /\/([^\/]+)\/\1\.html/.exec(window.location.href);
+        var match = /\/([^\/]+)\.html$/.exec(window.location.pathname);
         if (match && match[1]) {
             return match[1];
         }
@@ -77,11 +77,11 @@
 
     var verifyBuildBar = function(scene) {
         if (!window.model || !isFunction(model.gwTechCardsActive)) {
-            console.error(MOD_TAG + '[' + scene + '] expected copied build-bar tech-card session observable is missing.');
+            console.error(MOD_TAG + '[' + scene + '] expected copied build-bar tech-card observable is missing.');
             return;
         }
 
-        console.log(MOD_TAG + '[' + scene + '] copied build-bar tech-card session support is active.');
+        console.log(MOD_TAG + '[' + scene + '] copied build-bar tech-card support is active.');
     };
 
     var verifyReconnect = function(scene) {

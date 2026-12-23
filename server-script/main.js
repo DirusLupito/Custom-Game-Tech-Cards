@@ -79,6 +79,11 @@ if (envDisableAIIndex != -1) {
     exports.DISABLE_AI = true;
 }
 
+// --dev-commands: the client passes it to its local server when it runs with
+// --hacks (development launches only). It enables player messages meant for
+// test drivers, such as dev_delete_my_units (states/playing.js).
+exports.DEV_COMMANDS = env.indexOf('--dev-commands') != -1;
+
 function shutdownWhenEmpty() {
     var emptyTimeout;
     utils.pushCallback(server, 'onConnect', function(onConnect, client, reconnect) {
@@ -202,24 +207,7 @@ function loadState(name) {
     return state;
 }
 
-_.forEach([
-        'empty',
-        'config',
-        'lobby',
-        'landing',
-        'playing',
-        'game_over',
-        'gw_lobby',
-        'gw_campaign',
-        'load_replay',
-        'load_save',
-        'replay',
-        'ladder_lobby'
-    ],
-    loadState
-);
-
-var curState = states.empty;
+var curState = loadState('empty');
 
 server.handlers.hello = function(msg) {
     var helloMessage = curState.hello_response;
@@ -267,6 +255,43 @@ if (gameModeIndex >= 0)
         gameMode = gameMode.substr(contentSeparator + 1);
     }
     exports.gameMode = gameMode;
+}
+
+function useScriptModBootstrap() {
+    if (exports.no_players || env.indexOf('--state') >= 0 || env.indexOf('--load-replay') >= 0
+            || env.indexOf('--server-id') >= 0) {
+        return false;
+    }
+    if (exports.gameMode !== '' && exports.gameMode !== 'Config' && exports.gameMode !== 'lobby') {
+        return false;
+    }
+    return env.indexOf('--parent-pid') >= 0 && env.indexOf('--server-name') < 0;
+}
+
+if (useScriptModBootstrap()) {
+    gameModes[exports.gameMode] = loadState('bootstrap');
+} else {
+    _.forEach([
+        'config',
+        'lobby',
+        'landing',
+        'playing',
+        'game_over',
+        'gw_lobby',
+        'gw_campaign',
+        'load_replay',
+        'load_save',
+        'replay',
+        'ladder_lobby'
+    ], loadState);
+}
+
+// Dev-only local ranked (1v1-vs-AI) test lobby. The state file is stripped from
+// public release builds (tools/release.py), so only require it when that mode is
+// actually requested, and never let a missing file take down the server.
+if (exports.gameMode === 'ranked_test_lobby') {
+    try { loadState('ranked_test_lobby'); }
+    catch (e) { console.error('ranked_test_lobby state unavailable:', e.toString()); }
 }
 
 exports.setState = setState;

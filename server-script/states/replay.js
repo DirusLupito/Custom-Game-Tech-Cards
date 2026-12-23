@@ -14,10 +14,20 @@ var players = {};
 var armies = [];
 var diplomaticStates = {};
 
+// Answers with vision_bits so the client's vision picker shows the server's grant (#782). This state
+// is reached only by a server started into it (`--state replay`); nothing in these scripts enters it.
+// Replays loaded with --load-replay, local ones included, go load_save -> playing with view_replay
+// set, and playing_shared answers change_vision_flags there.
 function playerMsg_changeVisionFlags(msg) {
     var flags = msg.payload.vision_flags;
-    if (flags)
-        sim.armies.setVisionBits(msg.client, flags);
+    if (!flags)
+        return;
+
+    sim.armies.setVisionBits(msg.client, flags);
+    msg.client.message({
+        message_type: 'vision_bits',
+        payload: sim.armies.getVisionBits(msg.client)
+    });
 }
 
 

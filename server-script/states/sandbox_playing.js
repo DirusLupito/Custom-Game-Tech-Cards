@@ -91,6 +91,11 @@ function playerMsg_changeVisionFlags(msg) {
     var response = server.respond(msg);
     var flags = msg.payload.vision_flags;
     sim.armies.setVisionBits(msg.client, flags);
+    // The UI learns the grant, and the control it may have cost, only from this answer (as in game_over.js).
+    msg.client.message({
+        message_type: 'vision_bits',
+        payload: sim.armies.getVisionBits(msg.client)
+    });
     response.succeed();
 }
 

@@ -83,6 +83,18 @@ function playerMsg_controlSim(msg) {
     response.succeed();
 }
 
+function playerMsg_changeVisionFlags(msg) {
+    var flags = msg.payload.vision_flags;
+    if (!flags)
+        return;
+
+    sim.armies.setVisionBits(msg.client, flags);
+    msg.client.message({
+        message_type: 'vision_bits',
+        payload: sim.armies.getVisionBits(msg.client)
+    });
+}
+
  var playerMsg_writeReplay = function (msg) {
     var allow_save = (server.clients.length === 1) || !!game_options.sandbox;
 
@@ -465,6 +477,7 @@ exports.enter = function (game_over_data)
         surrender: playerMsg_surrender,
         trim_history_and_restart: playerMsg_trim_history_and_restart,
         control_sim: playerMsg_controlSim,
+        change_vision_flags: playerMsg_changeVisionFlags,
         write_replay: playerMsg_writeReplay,
         // Host-only co-op GW "Continue War" handler for full process restart.
         gw_return_to_campaign_restart: playerMsg_gwReturnToCampaignRestart,

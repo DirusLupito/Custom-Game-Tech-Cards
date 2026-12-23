@@ -1693,11 +1693,34 @@ function LobbyModel(creator) {
         return _.keys(self.players).length;
     };
 
+    var steamIdBeaconRetryPending = false;
+    var steamIdBeaconRetryStopped = false;
+    cleanup.push(function () { steamIdBeaconRetryStopped = true; });
+
     self.updateBeacon = function()
     {
         debug_log('updateBeacon');
         var numPlayerSlots = self.numPlayerSlots();
         server.maxClients = Math.min(MAX_PLAYERS, numPlayerSlots) + Math.min(MAX_SPECTATORS, main.spectators);
+
+        // Steam-enabled games must not advertise until Steam has assigned the
+        // server's P2P identity, or joining clients would try to connect to an
+        // unroutable placeholder ID. Retry until the ID arrives.
+        if (server.steam_networking_enabled && !server.steam_id)
+        {
+            server.beacon = null;
+            if (!steamIdBeaconRetryPending)
+            {
+                steamIdBeaconRetryPending = true;
+                _.delay(function() {
+                    steamIdBeaconRetryPending = false;
+                    if (!steamIdBeaconRetryStopped)
+                        self.updateBeacon();
+                }, 1000);
+            }
+            return;
+        }
+
         var publish = !server.closed && (self.settings.public || bouncer.getWhitelist().length) && !self.settings.hidden;
 
         if (publish)
@@ -3400,30 +3423,9 @@ function playerMsg_setLoading(msg) {
 function playerMsg_modDataAvailable(msg)
 {
     debug_log('playerMsg_modDataAvailable');
-
-    var response = server.respond(msg);
-
-    if (lobbyModel.creator !== msg.client.id) {
-        return response.fail("Mod data can only be provided by lobby creator");
+    if (server_utils.authorizeModUpload(msg, lobbyModel.creator)) {
+        updateUnitList();
     }
-
-    var auth_token = "";
-    var hasMods = false;
-    var mods = server.getMods();
-    if (mods !== undefined)
-    {
-        auth_token = mods.auth_token || "";
-        if (mods.mounted_mods !== undefined && mods.mounted_mods.length > 0) {
-            hasMods = true;
-        }
-    }
-    if (hasMods) {
-        return response.fail("Mod data is already mounted");
-    }
-
-    response.succeed({ "auth_token": auth_token });
-
-    updateUnitList();
 }
 
 function check_cheat(cheatname, callback) {
@@ -3539,9 +3541,20 @@ exports.enter = function (owner) {
 
     var client_data = initOwner(owner);
 
+    // empty.js checks the password before it hands over an owner, so this is
+    // a safety net: turn the client away and go back to waiting. Under
+    // --no-players (config.js) the owner is a game config, not a client; there
+    // is no one to reject, so shut the server down.
     if (SERVER_PASSWORD && client_data.password !== SERVER_PASSWORD ) {
-        sim.shutdown(false);
-        server.exit();
+        if (owner && owner.message) {
+            console.log('lobby: owner has invalid credentials; returning to empty.');
+            server.rejectClient(owner, 'Credentials are invalid');
+            main.setState(main.states.empty);
+        }
+        else {
+            sim.shutdown(false);
+            server.exit();
+        }
         return;
     }
 

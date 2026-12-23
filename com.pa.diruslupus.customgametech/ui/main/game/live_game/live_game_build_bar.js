@@ -242,9 +242,7 @@ $(document).ready(function () {
 
         self.parseSelection = function(selection)
         {
-            var curSpecs = self.selectedSpecs();
-            var removeSpecs = _.clone(curSpecs);
-            var addSpecs = {};
+            var newSpecs = {};
 
             var resolveBuildSpecId = function(id) {
                 if (self.buildLists[id])
@@ -345,39 +343,16 @@ $(document).ready(function () {
                 return null;
             };
 
-            // Calculate the spec delta
             _.forIn(selection.spec_ids, function(count, id)
             {
                 var resolvedId = resolveBuildSpecId(id);
                 if (!resolvedId)
                     return;
 
-                if (removeSpecs[resolvedId] || curSpecs[resolvedId])
-                {
-                    delete removeSpecs[resolvedId];
-                    return;
-                }
-
-                addSpecs[resolvedId] = self.buildLists[resolvedId];
+                newSpecs[resolvedId] = self.buildLists[resolvedId];
             });
 
-            var addEmpty = _.isEmpty(addSpecs);
-            var removeEmpty = _.isEmpty(removeSpecs);
-            if (!addEmpty || !removeEmpty)
-            {
-                if (!removeEmpty)
-                {
-                    _.forIn(removeSpecs, function(build, id)
-                    {
-                        delete curSpecs[id];
-                    });
-                }
-                if (!addEmpty)
-                {
-                    _.assign(curSpecs, addSpecs);
-                }
-                self.selectedSpecs.notifySubscribers(curSpecs);
-            }
+            self.selectedSpecs(newSpecs);
 
             // Update counts
             var buildItems = self.buildItems();
@@ -421,13 +396,22 @@ $(document).ready(function () {
     function BuildBarViewModel() {
         var self = this;
         self.gwCoopMode = ko.observable(false).extend({ session: 'gw_coop_mode' });
-        self.gwTechCardsActive = ko.observable(false).extend({ session: 'gw_tech_cards_active' });
+        self.gwTechCardsActive = ko.observable(false);
         self.gwCampaignUnitSpecTag = ko.observable('.player').extend({ session: 'gw_campaign_unit_spec_tag' });
 
         self.unitSpecs = $.Deferred();
-        self.getSpecTag = api.game.getUnitSpecTag().then(function(tag) {
+        var engineTag = $.Deferred();
+        api.game.getUnitSpecTag().then(engineTag.resolve, engineTag.reject);
+        self.getSpecTag = $.when(
+            engineTag,
+            api.Panel.query(api.Panel.parentId, 'query.gw_tech')
+        ).then(function(tag, tech) {
             var sessionTag = self.gwCampaignUnitSpecTag();
-            if (self.gwCoopMode() || self.gwTechCardsActive()) {
+            self.gwTechCardsActive(tech.active);
+            if (tech.active) {
+                self.specTag = tech.unit_spec_tag;
+            }
+            else if (self.gwCoopMode()) {
                 if (_.isString(tag) && tag !== '.player') {
                     self.specTag = tag;
                 }

@@ -1,6 +1,11 @@
 var console = require('console'); // temporary workaround
 var Q = require('thirdparty/q');
 var _ = require('thirdparty/lodash');
+var env = require('env');
+
+// Flat (slab) planets are off unless the server runs with --flat-maps
+// (libs/planet/flat_maps_option.h; a client passes it to its local server).
+exports.flatMapsEnabled = env.indexOf('--flat-maps') >= 0;
 
 exports.MAX_PLANETS = 16;
 
@@ -28,6 +33,9 @@ function validatePlanet(planet)
         planet.generator = planet.planet
     }
 
+    if (planet.generator.shape === 'flat' && !exports.flatMapsEnabled)
+        return "This server does not support flat planets (it runs without --flat-maps)";
+
     //normalize generator values
     function normalizeNumber(val, min, max, dflt) {
         if (typeof val == 'number')
@@ -45,6 +53,14 @@ function validatePlanet(planet)
     planet.generator.metalClusters = normalizeNumber(planet.generator.metalClusters, 0, 100, 50);
     if (planet.generator.biome === "moon")
         planet.generator.waterHeight = -1;
+    // flat planets: a width x length slab (metres) whose top face sits at the radius
+    if (planet.generator.shape === 'flat') {
+        planet.generator.width = normalizeNumber(planet.generator.width, 200, 20000, 2 * (planet.generator.radius || 700));
+        planet.generator.length = normalizeNumber(planet.generator.length, 200, 20000, 2 * (planet.generator.radius || 700));
+        // how a symmetric flat planet copies its generating half
+        if (['mirror_x', 'mirror_y', 'rotate_180'].indexOf(planet.generator.flatSymmetry) < 0)
+            planet.generator.flatSymmetry = 'rotate_180';
+    }
 
     var d = Q.defer();
 
@@ -61,6 +77,15 @@ function validatePlanet(planet)
 
     return d;
 }
+
+// The planet's radius as a "how big is this planet" number: generator.radius on
+// a sphere; on a flat planet the radius of a sphere with the same surface area,
+// sqrt(width * length / (4 pi)).
+exports.planetSizeRadius = function(generator) {
+    if (generator.shape === 'flat')
+        return Math.sqrt((generator.width * generator.length) / (4 * Math.PI));
+    return generator.radius;
+};
 
 exports.validateSystemConfig = function(systemConfig) {
     var planets = systemConfig.planets;

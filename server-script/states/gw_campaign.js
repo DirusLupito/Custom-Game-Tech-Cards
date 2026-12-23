@@ -5,6 +5,7 @@ var utils = require('utils');
 var content_manager = require('content_manager');
 var bouncer = require('bouncer');
 var _ = require('thirdparty/lodash');
+var campaignOperators = require('states/gw_campaign_operators');
 
 var DEFAULT_GW_CAMPAIGN_PLAYERS = 2;
 var DEFAULT_GW_CAMPAIGN_PLAYERS_LIMIT = 12;
@@ -12,6 +13,10 @@ var VIEWER_RECONNECT_TIMEOUT = 30 * 1000; // ms
 var MAX_LOBBY_CHAT_HISTORY = 100;
 var CLIENT_MOD_MANIFEST_TIMEOUT_MS = 60 * 1000; // ms
 var CLIENT_MOD_SELF_DISCONNECT_TIMEOUT_MS = 60 * 1000; // ms
+// Host snapshot publication normally starts immediately. This watchdog exists for
+// the scene gap where the host has no request_gw_campaign_snapshot_publish handler.
+// It only releases the coalescing latch; it never retransmits a snapshot itself.
+var SNAPSHOT_PUBLISH_TIMEOUT_MS = 2 * 60 * 1000; // ms
 
 // We determine the max players limit for the campaign lobby in a two stage process;
 // first we see if the launch option (in steam, --local-server-max-players=N) is present and valid, and if so we use that; 
@@ -52,10 +57,27 @@ function GWCampaignModel(creator) {
     self.lastSnapshot = undefined;
     self.lastSnapshotSeq = 0;
     self.snapshotRequestInFlight = false;
-    self.lastSnapshotStale = true;
+    self.snapshotRequestInFlightId = undefined;
+    self.snapshotRequestSerial = 0;
+    self.snapshotPublishTimeout = undefined;
+    // These maps describe the lifetime of one viewer connection. Reconnect clears
+    // them even when the new connection reuses the same player ID.
+    //
+    // Initial-sync request -> snapshot subscriber -> snapshot delivered -> gw_play ready.
+    // The first map makes initial_sync idempotent. The second authorizes snapshot
+    // delivery. The third both suppresses duplicates and proves initial delivery.
+    // The fourth means the final scene has installed all base and mod handlers.
+    self.snapshotInitialSyncRequestedByClientId = {};
+    self.snapshotSubscribersByClientId = {};
+    self.lastSnapshotSentSeqByClientId = {};
+    self.campaignUpdatesReadyByClientId = {};
+    // Updates received between "snapshot delivered" and "gw_play ready" live here.
+    // Each client has one FIFO shared by actions, inventory messages, and operators.
+    self.pendingCampaignUpdatesByClientId = {};
     self.lobbyChatHistory = [];
     self.requiredClientModIdentifiers = [];
     self.requiredClientModNamesById = {};
+    self.requiredClientModVersionsById = {};
     self.requiredClientModsPublished = false;
     self.pendingManifestTimeoutByClientId = {};
     self.pendingSelfDisconnectTimeoutByClientId = {};
@@ -64,6 +86,8 @@ function GWCampaignModel(creator) {
     self.clientLoading = {};
     self.clientLoadingStatus = {};
     self.pendingTechCatchupRequestByClientId = {};
+    // The viewer's chosen loadout.
+    self.pendingLoadoutRequestByClientId = {};
     self.access = {
         password: '',
         friends: [],
@@ -107,9 +131,7 @@ function GWCampaignModel(creator) {
 
         if (_.has(data, 'friends')) {
             bouncer.clearWhitelist();
-            if (_.isArray(data.friends) && data.friends.length)
-                _.forEach(data.friends, function(id) { bouncer.addPlayerToWhitelist(id); });
-            self.access.friends = _.isArray(data.friends) ? _.cloneDeep(data.friends) : [];
+            self.access.friends = [];
         }
 
         if (_.has(data, 'blocked')) {
@@ -165,23 +187,93 @@ function GWCampaignModel(creator) {
         return normalizedNames;
     };
 
-    self.setRequiredClientModsData = function(requiredIdentifiers, requiredNamesById, published) {
+    self.normalizeClientModVersion = function(version) {
+        if (_.isUndefined(version) || version === null)
+            return '';
+
+        return String(version).trim();
+    };
+
+    self.normalizeClientModVersionsById = function(versionsById, identifiers) {
+        var normalizedVersions = {};
+        _.forEach(identifiers || [], function(identifier) {
+            normalizedVersions[identifier] = '';
+        });
+
+        _.forIn(versionsById || {}, function(version, key) {
+            var normalizedIdentifier = self.normalizeClientModIdentifier(key);
+            if (!normalizedIdentifier || identifiers.indexOf(normalizedIdentifier) === -1)
+                return;
+
+            normalizedVersions[normalizedIdentifier] = self.normalizeClientModVersion(version);
+        });
+
+        return normalizedVersions;
+    };
+
+    self.setRequiredClientModsData = function(requiredIdentifiers, requiredNamesById, requiredVersionsById, published) {
         var previousRequiredIdentifiers = _.clone(self.requiredClientModIdentifiers);
+        var previousRequiredVersionsById = _.cloneDeep(self.requiredClientModVersionsById);
         var previousPublished = self.requiredClientModsPublished;
         self.requiredClientModIdentifiers = self.normalizeClientModIdentifiers(requiredIdentifiers);
         self.requiredClientModNamesById = self.normalizeClientModNamesById(requiredNamesById, self.requiredClientModIdentifiers);
+        self.requiredClientModVersionsById = self.normalizeClientModVersionsById(requiredVersionsById, self.requiredClientModIdentifiers);
         self.requiredClientModsPublished = !!published;
 
-        if (previousPublished !== self.requiredClientModsPublished || !_.isEqual(previousRequiredIdentifiers, self.requiredClientModIdentifiers)) {
+        if (previousPublished !== self.requiredClientModsPublished
+                || !_.isEqual(previousRequiredIdentifiers, self.requiredClientModIdentifiers)
+                || !_.isEqual(previousRequiredVersionsById, self.requiredClientModVersionsById)) {
             self.clientManifestValidatedByClientId = {};
         }
 
         console.log('[GW COOP] MOD CHECK [gw_campaign] required_identifiers=' + JSON.stringify(self.requiredClientModIdentifiers)
+            + ' required_versions=' + JSON.stringify(self.requiredClientModVersionsById)
             + ' published=' + self.requiredClientModsPublished);
 
         if (!self.requiredClientModsPublished) {
             self.clearAllPendingManifestTimeouts();
         }
+    };
+
+    self.getRequiredClientModsForBeacon = function() {
+        var identifiers = _.clone(self.requiredClientModIdentifiers || []);
+        var names = _.map(identifiers, function(identifier) {
+            return self.requiredClientModNamesById[identifier] || identifier;
+        });
+
+        return {
+            names: names,
+            identifiers: identifiers
+        };
+    };
+
+    self.getBeaconModsData = function(serverModsData, requiredClientModsData) {
+        var names = [];
+        var identifiers = [];
+        var seen = {};
+
+        var addMod = function(name, identifier) {
+            var key = self.normalizeClientModIdentifier(identifier) || (_.isString(name) ? name.toLowerCase() : '');
+            if (!key || seen[key])
+                return;
+
+            seen[key] = true;
+            names.push(name || identifier);
+            identifiers.push(identifier);
+        };
+
+        _.forEach(serverModsData.identifiers || [], function(identifier, index) {
+            addMod((serverModsData.names || [])[index], identifier);
+        });
+
+        _.forEach(requiredClientModsData.identifiers || [], function(identifier, index) {
+            addMod((requiredClientModsData.names || [])[index], identifier);
+        });
+
+        return {
+            names: names,
+            identifiers: identifiers
+        };
     };
 
     self.clearPendingSelfDisconnectTimeout = function(clientId) {
@@ -219,7 +311,19 @@ function GWCampaignModel(creator) {
         self.clearAllPendingSelfDisconnectTimeouts();
     };
 
-    self.buildMissingRequiredModsReason = function(missingIdentifiers, extraIdentifiers, extraNamesById) {
+    self.buildClientModVersionMismatchLabels = function(versionMismatchIdentifiers, activeVersionsById) {
+        return _.map(versionMismatchIdentifiers || [], function(identifier) {
+            var displayName = self.requiredClientModNamesById && self.requiredClientModNamesById[identifier];
+            var label = (_.isString(displayName) && displayName.length)
+                ? displayName
+                : identifier;
+
+            return label + ' host=' + (self.requiredClientModVersionsById[identifier] || '<none>')
+                + ' local=' + (activeVersionsById && activeVersionsById[identifier] || '<none>');
+        });
+    };
+
+    self.buildMissingRequiredModsReason = function(missingIdentifiers, extraIdentifiers, extraNamesById, versionMismatchIdentifiers, activeVersionsById) {
         var parts = [];
 
         if (missingIdentifiers && missingIdentifiers.length) {
@@ -244,6 +348,12 @@ function GWCampaignModel(creator) {
             }).join(', '));
         }
 
+        if (versionMismatchIdentifiers && versionMismatchIdentifiers.length) {
+            parts.push('different version ' + _.map(self.buildClientModVersionMismatchLabels(versionMismatchIdentifiers, activeVersionsById), function(label) {
+                return '[' + label + ']';
+            }).join(', '));
+        }
+
         if (!parts.length) {
             return 'Client mod mismatch [client did not report active GW-affecting client mods]';
         }
@@ -251,19 +361,20 @@ function GWCampaignModel(creator) {
         return 'Client mod mismatch: ' + parts.join('; ');
     };
 
-    self.notifyClientMissingRequiredMods = function(client, missingIdentifiers, extraIdentifiers, extraNamesById) {
+    self.notifyClientMissingRequiredMods = function(client, missingIdentifiers, extraIdentifiers, extraNamesById, versionMismatchIdentifiers, activeVersionsById) {
         if (!client || !client.connected) {
             return;
         }
 
         var normalizedExtraNamesById = self.normalizeClientModNamesById(extraNamesById, extraIdentifiers || []);
-        var rejectReason = self.buildMissingRequiredModsReason(missingIdentifiers, extraIdentifiers, normalizedExtraNamesById);
+        var rejectReason = self.buildMissingRequiredModsReason(missingIdentifiers, extraIdentifiers, normalizedExtraNamesById, versionMismatchIdentifiers, activeVersionsById);
 
         self.clearPendingSelfDisconnectTimeout(client.id);
 
         console.log('[GW COOP] MOD CHECK [gw_campaign] notifying client=' + client.id
             + ' missing=' + JSON.stringify(missingIdentifiers)
             + ' extra=' + JSON.stringify(extraIdentifiers)
+            + ' version_mismatch=' + JSON.stringify(versionMismatchIdentifiers)
             + ' reason="' + rejectReason + '"');
 
         client.message({
@@ -272,9 +383,12 @@ function GWCampaignModel(creator) {
                 reason: rejectReason,
                 missing_identifiers: _.clone(missingIdentifiers || []),
                 extra_identifiers: _.clone(extraIdentifiers || []),
+                version_mismatch_identifiers: _.clone(versionMismatchIdentifiers || []),
                 required_identifiers: _.clone(self.requiredClientModIdentifiers),
                 required_names_by_id: _.cloneDeep(self.requiredClientModNamesById),
-                extra_names_by_id: _.cloneDeep(normalizedExtraNamesById)
+                required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
+                extra_names_by_id: _.cloneDeep(normalizedExtraNamesById),
+                active_required_versions_by_id: _.cloneDeep(activeVersionsById || {})
             }
         });
 
@@ -286,6 +400,22 @@ function GWCampaignModel(creator) {
             self.clearPendingSelfDisconnectTimeout(client.id);
             console.warn('[GW COOP] MOD CHECK [gw_campaign] client did not self-disconnect after missing required mod notice; leaving connection open client=' + client.id + ' reason="' + rejectReason + '"');
         }, CLIENT_MOD_SELF_DISCONNECT_TIMEOUT_MS);
+    };
+
+    // The shape a start card leaves: loadout card first, a free tech bank, units.
+    self.isStartingInventory = function(inventory, loadoutCardId) {
+        return !!inventory
+            && _.isArray(inventory.cards) && inventory.cards.length > 0
+            && !!inventory.cards[0] && inventory.cards[0].id === loadoutCardId
+            && _.isNumber(inventory.maxCards) && inventory.maxCards > inventory.cards.length
+            && _.isArray(inventory.units) && inventory.units.length > 0;
+    };
+
+    self.getConnectedHost = function() {
+        var host = _.find(server.clients, function(client) {
+            return client.id === self.creatorId;
+        });
+        return host && host.connected ? host : undefined;
     };
 
     self.requestClientManifest = function(client, reconnect) {
@@ -308,7 +438,8 @@ function GWCampaignModel(creator) {
             message_type: 'request_client_mod_manifest',
             payload: {
                 required_identifiers: self.requiredClientModIdentifiers,
-                required_names_by_id: self.requiredClientModNamesById
+                required_names_by_id: self.requiredClientModNamesById,
+                required_versions_by_id: self.requiredClientModVersionsById
             }
         });
 
@@ -344,11 +475,16 @@ function GWCampaignModel(creator) {
             game_name: _.isString(self.settings.game_name) ? self.settings.game_name : 'GW Co-op Campaign',
             tag: _.isString(self.settings.tag) ? self.settings.tag : 'Testing',
             public: _.isBoolean(self.settings.public) ? self.settings.public : true,
-            friends: !!self.settings.friends,
-            hidden: !!self.settings.hidden,
+            friends: false,
+            hidden: !self.settings.public,
             shared_control: self.effectiveSharedControl(),
-            per_player_tech_cards: self.perPlayerTechCards
+            per_player_tech_cards: self.perPlayerTechCards,
+            max_clients: self.maxClients
         };
+
+        var battleLaunchClients = parseInt(payloadSettings.battle_launch_clients);
+        if (_.isFinite(battleLaunchClients) && battleLaunchClients > 0)
+            settings.battle_launch_clients = Math.floor(battleLaunchClients);
 
         // Host payload is optional fallback metadata; authoritative values come from self.settings.
         if (!_.isString(settings.game_name) && _.isString(payloadSettings.game_name))
@@ -366,11 +502,12 @@ function GWCampaignModel(creator) {
             required_client_mods: {
                 required_identifiers: _.clone(self.requiredClientModIdentifiers),
                 required_names_by_id: _.cloneDeep(self.requiredClientModNamesById),
+                required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
                 required_client_mods_published: self.requiredClientModsPublished
             },
             access: {
                 password: _.isString(self.access.password) ? self.access.password : '',
-                friends: _.cloneDeep(bouncer.getWhitelist()),
+                friends: [],
                 blocked: _.cloneDeep(bouncer.getBlacklist())
             }
         };
@@ -431,9 +568,10 @@ function GWCampaignModel(creator) {
 
         self.updateBouncer(data);
 
-        var hasFriendsList = bouncer.getWhitelist().length > 0;
-        self.settings.friends = hasFriendsList;
-        self.settings.hidden = (!self.settings.public && !hasFriendsList);
+        bouncer.clearWhitelist();
+        self.access.friends = [];
+        self.settings.friends = false;
+        self.settings.hidden = !self.settings.public;
     };
 
     self.getConnectedClients = function() {
@@ -682,8 +820,111 @@ function GWCampaignModel(creator) {
         return unlockedStartCardIds;
     };
 
+    // We hold post-snapshot updates until gw_play is ready because the loading and
+    // loadout scenes do not install handlers for all stateful campaign messages.
+    //
+    // snapshotBacked has a narrower meaning than its name may suggest: it means the
+    // update is already represented in the server's cached snapshot when that cache
+    // is sent in gw_campaign_loadout_complete. The server writes player loadouts,
+    // unlocked start cards, pending cards, deletions, and choices into the cached
+    // co-op inventory records, so replaying those queued messages after applying the
+    // loadout-completion snapshot would apply the same mutation twice.
+    //
+    // Campaign actions and arbitrary operators are not snapshotBacked. The server
+    // only relays them; it does not execute them against its cached GW.Game state.
+    // They must therefore survive loadout completion and be replayed after gw_play
+    // installs its handlers. A newly published full host snapshot is different: it
+    // supersedes every update that preceded it, so sendSnapshotToClient clears the
+    // entire older queue regardless of this flag. Updates queued after loadout
+    // completion also remain untouched and are flushed normally.
+    self.sendOrQueueCampaignUpdate = function(client, message, snapshotBacked) {
+        if (!client || !message || !_.isString(message.message_type)) {
+            console.error('[GW COOP] cannot send invalid campaign update client=' + (client && client.id) + ' type=' + (message && message.message_type));
+            return false;
+        }
+
+        if (client.id === self.creatorId) {
+            client.message(message);
+            return true;
+        }
+
+        if (!client.connected) {
+            console.error('[GW COOP] cannot send campaign update to disconnected viewer client=' + client.id + ' type=' + message.message_type);
+            return false;
+        }
+
+        if (self.campaignUpdatesReadyByClientId[client.id]) {
+            client.message(message);
+            return true;
+        }
+
+        if (!_.has(self.lastSnapshotSentSeqByClientId, client.id)) {
+            // Before the initial snapshot, the live host state already includes this
+            // update. Replaying it after that snapshot would apply it twice.
+            console.log('[GW COOP] skipping pre-snapshot campaign update client=' + client.id + ' type=' + message.message_type);
+            return false;
+        }
+
+        var queue = self.pendingCampaignUpdatesByClientId[client.id];
+        if (!queue) {
+            queue = [];
+            self.pendingCampaignUpdatesByClientId[client.id] = queue;
+        }
+
+        queue.push({
+            message: _.cloneDeep(message),
+            snapshotBacked: !!snapshotBacked
+        });
+        console.log('[GW COOP] queued campaign update client=' + client.id + ' type=' + message.message_type + ' queue_length=' + queue.length);
+        return true;
+    };
+
+    self.broadcastCampaignUpdate = function(message, snapshotBacked) {
+        _.forEach(self.getConnectedClients(), function(client) {
+            self.sendOrQueueCampaignUpdate(client, message, snapshotBacked);
+        });
+    };
+
+    self.clearQueuedCampaignUpdates = function(clientId, snapshotBackedOnly, reason) {
+        var queue = self.pendingCampaignUpdatesByClientId[clientId];
+        if (!queue || !queue.length) {
+            return 0;
+        }
+
+        // snapshotBackedOnly is true only for the selective clear immediately before
+        // gw_campaign_loadout_complete. A full fresh snapshot passes false here to
+        // clear everything, rather than to retain only a different message category.
+        var retained = snapshotBackedOnly
+            ? _.filter(queue, function(entry) { return !entry.snapshotBacked; })
+            : [];
+        var removed = queue.length - retained.length;
+
+        if (retained.length) {
+            self.pendingCampaignUpdatesByClientId[clientId] = retained;
+        }
+        else {
+            delete self.pendingCampaignUpdatesByClientId[clientId];
+        }
+
+        if (removed) {
+            console.log('[GW COOP] cleared queued campaign updates client=' + clientId + ' count=' + removed + ' reason=' + reason);
+        }
+        return removed;
+    };
+
+    self.flushQueuedCampaignUpdates = function(client) {
+        var queue = self.pendingCampaignUpdatesByClientId[client.id] || [];
+        delete self.pendingCampaignUpdatesByClientId[client.id];
+
+        console.log('[GW COOP] flushing queued campaign updates client=' + client.id + ' count=' + queue.length);
+        _.forEach(queue, function(entry) {
+            client.message(entry.message);
+        });
+        return queue.length;
+    };
+
     self.broadcastCoopPlayerTechCardDeleted = function(client, cardIndex, updatedAt) {
-        server.broadcast({
+        self.broadcastCampaignUpdate({
             message_type: 'gw_campaign_player_tech_card_deleted',
             payload: {
                 client_id: client.id,
@@ -691,11 +932,11 @@ function GWCampaignModel(creator) {
                 card_index: cardIndex,
                 updated_at: updatedAt
             }
-        });
+        }, true);
     };
 
     self.broadcastCoopPlayerUnlockedStartCards = function(client, unlockedStartCardIds, updatedAt) {
-        server.broadcast({
+        self.broadcastCampaignUpdate({
             message_type: 'gw_campaign_player_unlocked_start_cards',
             payload: {
                 client_id: client.id,
@@ -703,11 +944,11 @@ function GWCampaignModel(creator) {
                 unlocked_start_card_ids: unlockedStartCardIds,
                 updated_at: updatedAt
             }
-        });
+        }, true);
     };
 
     self.broadcastCoopPlayerTechCardChoice = function(client, star, selectedCardIndex, updatedAt, dealIndex, techCardDealCount) {
-        server.broadcast({
+        self.broadcastCampaignUpdate({
             message_type: 'gw_campaign_player_tech_card_choice',
             payload: {
                 client_id: client.id,
@@ -718,7 +959,7 @@ function GWCampaignModel(creator) {
                 tech_card_deal_count: techCardDealCount,
                 updated_at: updatedAt
             }
-        });
+        }, true);
     };
 
     self.normalizeCoopPlayerInventoryForOperator = function(inventory) {
@@ -886,13 +1127,37 @@ function GWCampaignModel(creator) {
         if (!system)
             return { planets: [] };
 
-        return utils.getMinimalSystemDescription(system);
+        var gameSystem = utils.getMinimalSystemDescription(system);
+        if (_.isString(gameSystem.name)) {
+            gameSystem.name = gameSystem.name.replace('!LOC:', '');
+        }
+
+        return gameSystem;
     };
 
+    var steamIdBeaconRetryPending = false;
+
     self.updateBeacon = function() {
+        // Steam-enabled games must not advertise until Steam has assigned the
+        // server's P2P identity, or joining clients would try to connect to an
+        // unroutable placeholder ID. Retry until the ID arrives.
+        if (server.steam_networking_enabled && !server.steam_id) {
+            server.beacon = null;
+            if (!steamIdBeaconRetryPending) {
+                steamIdBeaconRetryPending = true;
+                _.delay(function() {
+                    steamIdBeaconRetryPending = false;
+                    if (self.active)
+                        self.updateBeacon();
+                }, 1000);
+            }
+            return;
+        }
+
         var connectedClients = self.getConnectedClients();
         var modsData = server.getModsForBeacon();
-        var hasFriendsList = bouncer.getWhitelist().length > 0;
+        var requiredClientModsData = self.getRequiredClientModsForBeacon();
+        var beaconModsData = self.getBeaconModsData(modsData, requiredClientModsData);
         var hostLoading = !!self.clientLoading[self.creatorId];
 
         if (hostLoading) {
@@ -900,11 +1165,8 @@ function GWCampaignModel(creator) {
             return;
         }
 
-        // So if this lobby is PRIVATE in the sense that you don't
-        // want anyone to join, or if you're forever alone
-        // but mark it as friends only (thereby excluding everyone)
-        // then there's no point in publishing it on the beacon since no one can join anyway.
-        var publish = !self.settings.hidden && (self.settings.public || hasFriendsList);
+        // Private campaign lobbies are intentionally omitted from the beacon.
+        var publish = !self.settings.hidden && self.settings.public;
 
         if (!publish) {
             server.beacon = null;
@@ -922,8 +1184,8 @@ function GWCampaignModel(creator) {
             spectators: 0,
             max_spectators: 0,
             mode: 'GalacticWar',
-            mod_names: modsData.names,
-            mod_identifiers: modsData.identifiers,
+            mod_names: beaconModsData.names,
+            mod_identifiers: beaconModsData.identifiers,
             cheat_config: main.cheats,
             player_names: _.map(connectedClients, function(client) { return client.name; }),
             spectator_names: [],
@@ -944,9 +1206,33 @@ function GWCampaignModel(creator) {
         };
     };
 
-    self.sendSnapshotToClient = function(client, reason) {
-        if (!client || !client.connected || !self.lastSnapshot)
-            return;
+    self.sendSnapshotToClient = function(client, reason, allowRedelivery) {
+        if (!client || !client.connected || !self.lastSnapshot) {
+            return false;
+        }
+
+        if (!self.snapshotSubscribersByClientId[client.id]) {
+            console.error('[GW COOP] refusing to send campaign snapshot to client that has not registered readiness id=' + client.id);
+            return false;
+        }
+
+        var redelivering = self.lastSnapshotSentSeqByClientId[client.id] === self.lastSnapshot.seq;
+        if (redelivering && !allowRedelivery) {
+            console.log('[GW COOP] suppressing duplicate campaign snapshot delivery client=' + client.id + ' seq=' + self.lastSnapshot.seq);
+            return false;
+        }
+
+        if (redelivering) {
+            // A new scene on the same connection may need the same baseline again.
+            // Preserve its FIFO: those updates happened after this cached snapshot
+            // and are not represented by it.
+            console.log('[GW COOP] redelivering cached campaign snapshot client=' + client.id + ' seq=' + self.lastSnapshot.seq);
+        }
+        else {
+            // This freshly published snapshot contains every host mutation that happened
+            // before it, so no older queued update may be replayed on top of it.
+            self.clearQueuedCampaignUpdates(client.id, false, 'snapshot_seq_' + self.lastSnapshot.seq);
+        }
 
         client.message({
             message_type: 'gw_campaign_snapshot',
@@ -955,19 +1241,20 @@ function GWCampaignModel(creator) {
                 requires_loadout: self.clientRequiresLoadout(client)
             })
         });
+        self.lastSnapshotSentSeqByClientId[client.id] = self.lastSnapshot.seq;
+        return true;
     };
 
-    self.requestSnapshotFromHost = function(reason, requester) {
-        var host = _.find(self.getConnectedClients(), function(client) {
-            return client.id === self.creatorId;
-        });
-
-        if (!host || !host.connected)
+    self.requestSnapshotFromHost = function(reason, requester, requestId) {
+        var host = self.getConnectedHost();
+        if (!host) {
             return false;
+        }
 
         host.message({
             message_type: 'request_gw_campaign_snapshot_publish',
             payload: {
+                request_id: requestId,
                 reason: reason || 'viewer_request',
                 requester_id: requester && requester.id,
                 requester_name: requester && requester.name
@@ -977,15 +1264,71 @@ function GWCampaignModel(creator) {
         return true;
     };
 
-    self.requestFreshSnapshotFromHost = function(reason, requester, force) {
-        if (self.snapshotRequestInFlight && !force) {
+    campaignOperators.installHelpers(self);
+
+    self.clearSnapshotRequestInFlight = function(reason, requestId) {
+        if (!_.isUndefined(requestId) && requestId !== self.snapshotRequestInFlightId) {
+            console.log('[GW COOP] ignoring stale snapshot publish result requestId=' + requestId + ' activeRequestId=' + self.snapshotRequestInFlightId);
+            return false;
+        }
+
+        var wasInFlight = self.snapshotRequestInFlight;
+        if (self.snapshotPublishTimeout) {
+            clearTimeout(self.snapshotPublishTimeout);
+            self.snapshotPublishTimeout = undefined;
+        }
+
+        self.snapshotRequestInFlight = false;
+        self.snapshotRequestInFlightId = undefined;
+        if (wasInFlight) {
+            console.log('[GW COOP] cleared snapshot publish request reason=' + reason);
+        }
+        return wasInFlight;
+    };
+
+    self.notifySnapshotPublishFailed = function(requestId, reason) {
+        _.forEach(self.getConnectedClients(), function(client) {
+            if (client.id === self.creatorId || !self.snapshotSubscribersByClientId[client.id]) {
+                return;
+            }
+
+            client.message({
+                message_type: 'gw_campaign_snapshot_request_failed',
+                payload: {
+                    request_id: requestId,
+                    reason: reason
+                }
+            });
+        });
+    };
+
+    self.requestFreshSnapshotFromHost = function(reason, requester) {
+        // One host publication can satisfy every viewer that subscribed while it was
+        // in flight. No request kind is allowed to bypass this global coalescing.
+        if (self.snapshotRequestInFlight) {
             console.log('[GW COOP] snapshot request already sent; coalescing reason=' + reason);
             return false;
         }
 
-        var requested = self.requestSnapshotFromHost(reason, requester);
-        self.snapshotRequestInFlight = requested;
-        return requested;
+        var requestId = ++self.snapshotRequestSerial;
+        self.snapshotRequestInFlight = true;
+        self.snapshotRequestInFlightId = requestId;
+        self.snapshotPublishTimeout = setTimeout(function() {
+            if (self.snapshotRequestInFlightId !== requestId) {
+                return;
+            }
+
+            console.error('[GW COOP] timed out waiting for host campaign snapshot publication requestId=' + requestId + ' reason=' + reason);
+            self.clearSnapshotRequestInFlight('host_publish_timeout', requestId);
+            self.notifySnapshotPublishFailed(requestId, 'host_publish_timeout');
+        }, SNAPSHOT_PUBLISH_TIMEOUT_MS);
+
+        if (!self.requestSnapshotFromHost(reason, requester, requestId)) {
+            self.clearSnapshotRequestInFlight('host_unavailable', requestId);
+            return false;
+        }
+
+        return true;
     };
 
     // Asks the host client to deal tech cards to a co-op player if they have fallen behind the host in terms of tech card deals.
@@ -1006,10 +1349,8 @@ function GWCampaignModel(creator) {
             return false;
         }
 
-        var host = _.find(self.getConnectedClients(), function(connectedClient) {
-            return connectedClient && connectedClient.id === self.creatorId;
-        });
-        if (!host || !host.connected) {
+        var host = self.getConnectedHost();
+        if (!host) {
             console.log('[GW COOP] Cannot request tech catch-up without connected host client.');
             return false;
         }
@@ -1053,6 +1394,12 @@ function GWCampaignModel(creator) {
         if (!client)
             return;
 
+        delete self.snapshotInitialSyncRequestedByClientId[client.id];
+        delete self.snapshotSubscribersByClientId[client.id];
+        delete self.lastSnapshotSentSeqByClientId[client.id];
+        delete self.campaignUpdatesReadyByClientId[client.id];
+        delete self.pendingCampaignUpdatesByClientId[client.id];
+
         var reconnectTimer = self.viewerReconnectTimers[client.id];
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
@@ -1069,6 +1416,12 @@ function GWCampaignModel(creator) {
                 delete self.clientLoading[client.id];
                 delete self.clientLoadingStatus[client.id];
                 delete self.pendingTechCatchupRequestByClientId[client.id];
+                delete self.pendingLoadoutRequestByClientId[client.id];
+                delete self.snapshotInitialSyncRequestedByClientId[client.id];
+                delete self.snapshotSubscribersByClientId[client.id];
+                delete self.lastSnapshotSentSeqByClientId[client.id];
+                delete self.campaignUpdatesReadyByClientId[client.id];
+                delete self.pendingCampaignUpdatesByClientId[client.id];
 
                 if (client.id === self.creatorId) {
                     console.log('[GW COOP] gw_campaign creator disconnected, exiting server');
@@ -1112,9 +1465,9 @@ function GWCampaignModel(creator) {
             self.requestClientManifest(client, reconnect);
         self.sendRoleToClient(client);
 
-        if (client.id !== self.creatorId) {
-            self.requestFreshSnapshotFromHost(reconnect ? 'viewer_reconnect' : 'viewer_joined', client);
-        }
+        // Do not request a snapshot here. The viewer requests it only after the
+        // loading scene has installed its snapshot handler; that request is also the
+        // server's proof that this connection is ready to receive the large payload.
     };
 
     // Called when the server first enters the gw_campaign state. 
@@ -1124,14 +1477,12 @@ function GWCampaignModel(creator) {
         server.maxClients = self.maxClients;
         console.log('[GW COOP] gw_campaign enter host=' + self.creatorName + ' id=' + self.creatorId);
 
-        // No password by default, but clear any that might be lingering from previous sessions just in case, along with whitelist/blacklist
-        // (which would correspond to the friends list unless there's some system I've never heard of before which also sets up
-        // white/blacklists for lobbies).
+        // No password by default, but clear any access lists that might be lingering from previous sessions.
         bouncer.setPassword('');
         bouncer.clearWhitelist();
         bouncer.clearBlacklist();
 
-        self.setRequiredClientModsData([], {}, false);
+        self.setRequiredClientModsData([], {}, {}, false);
 
         var handlers = {
             set_required_client_mods: function(msg) {
@@ -1140,10 +1491,12 @@ function GWCampaignModel(creator) {
 
                 var payload = msg.payload || {};
                 console.log('[GW COOP] MOD CHECK [gw_campaign] host set_required_client_mods from=' + msg.client.id + ' payload=' + JSON.stringify(payload));
-                self.setRequiredClientModsData(payload.required_identifiers, payload.required_names_by_id, true);
+                self.setRequiredClientModsData(payload.required_identifiers, payload.required_names_by_id, payload.required_versions_by_id, true);
+                self.updateControl();
                 self.requestConnectedClientManifests('host_published_required_mods');
                 server.respond(msg).succeed({
                     required_identifiers: self.requiredClientModIdentifiers,
+                    required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
                     required_client_mods_published: self.requiredClientModsPublished
                 });
             },
@@ -1156,17 +1509,20 @@ function GWCampaignModel(creator) {
                 var activeIdentifiers = self.normalizeClientModIdentifiers(msg.payload && msg.payload.active_identifiers);
                 var activeRequiredIdentifiers;
                 var activeRequiredNamesById;
+                var activeRequiredVersionsById;
                 var manifestMalformed = false;
 
                 if (msg.payload && _.isArray(msg.payload.active_required_identifiers)) {
                     activeRequiredIdentifiers = self.normalizeClientModIdentifiers(msg.payload.active_required_identifiers);
                     activeRequiredNamesById = self.normalizeClientModNamesById(msg.payload.active_required_names_by_id, activeRequiredIdentifiers);
+                    activeRequiredVersionsById = self.normalizeClientModVersionsById(msg.payload.active_required_versions_by_id, activeRequiredIdentifiers);
                 }
                 else {
                     manifestMalformed = true;
                     console.log('[GW COOP] MOD CHECK [gw_campaign] malformed manifest from client=' + msg.client.id + '; active_required_identifiers missing');
                     activeRequiredIdentifiers = [];
                     activeRequiredNamesById = {};
+                    activeRequiredVersionsById = {};
                 }
 
                 var missingIdentifiers = _.filter(self.requiredClientModIdentifiers, function(identifier) {
@@ -1175,31 +1531,40 @@ function GWCampaignModel(creator) {
                 var extraIdentifiers = _.filter(activeRequiredIdentifiers, function(identifier) {
                     return self.requiredClientModIdentifiers.indexOf(identifier) === -1;
                 });
+                var versionMismatchIdentifiers = _.filter(self.requiredClientModIdentifiers, function(identifier) {
+                    return activeRequiredIdentifiers.indexOf(identifier) !== -1
+                        && self.requiredClientModVersionsById[identifier] !== activeRequiredVersionsById[identifier];
+                });
 
                 console.log('[GW COOP] MOD CHECK [gw_campaign] manifest from client=' + msg.client.id
                     + ' active=' + JSON.stringify(activeIdentifiers)
                     + ' active_required=' + JSON.stringify(activeRequiredIdentifiers)
+                    + ' active_versions=' + JSON.stringify(activeRequiredVersionsById)
                     + ' missing=' + JSON.stringify(missingIdentifiers)
                     + ' extra=' + JSON.stringify(extraIdentifiers)
+                    + ' version_mismatch=' + JSON.stringify(versionMismatchIdentifiers)
                     + ' malformed=' + manifestMalformed
                     + ' required=' + JSON.stringify(self.requiredClientModIdentifiers));
 
                 self.clearPendingManifestTimeout(msg.client.id);
 
-                if (manifestMalformed || missingIdentifiers.length || extraIdentifiers.length) {
-                    var rejectReason = self.buildMissingRequiredModsReason(missingIdentifiers, extraIdentifiers, activeRequiredNamesById);
+                if (manifestMalformed || missingIdentifiers.length || extraIdentifiers.length || versionMismatchIdentifiers.length) {
+                    var rejectReason = self.buildMissingRequiredModsReason(missingIdentifiers, extraIdentifiers, activeRequiredNamesById, versionMismatchIdentifiers, activeRequiredVersionsById);
                     self.clientManifestValidatedByClientId[msg.client.id] = false;
                     server.respond(msg).succeed({
                         missing: missingIdentifiers,
                         missing_identifiers: missingIdentifiers,
                         extra_identifiers: extraIdentifiers,
+                        version_mismatch_identifiers: versionMismatchIdentifiers,
                         reason: rejectReason,
                         required_identifiers: _.clone(self.requiredClientModIdentifiers),
                         required_names_by_id: _.cloneDeep(self.requiredClientModNamesById),
+                        required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
                         extra_names_by_id: _.cloneDeep(activeRequiredNamesById),
+                        active_required_versions_by_id: _.cloneDeep(activeRequiredVersionsById),
                         requires_acknowledgement: true
                     });
-                    self.notifyClientMissingRequiredMods(msg.client, missingIdentifiers, extraIdentifiers, activeRequiredNamesById);
+                    self.notifyClientMissingRequiredMods(msg.client, missingIdentifiers, extraIdentifiers, activeRequiredNamesById, versionMismatchIdentifiers, activeRequiredVersionsById);
                     return;
                 }
 
@@ -1212,6 +1577,7 @@ function GWCampaignModel(creator) {
                         message_type: 'all_client_mods_match',
                         payload: {
                             required_identifiers: _.clone(self.requiredClientModIdentifiers),
+                            required_versions_by_id: _.cloneDeep(self.requiredClientModVersionsById),
                             required_client_mods_published: self.requiredClientModsPublished
                         }
                     });
@@ -1230,28 +1596,130 @@ function GWCampaignModel(creator) {
             request_gw_campaign_snapshot: function(msg) {
                 var payload = msg.payload || {};
                 var reason = _.isString(payload.reason) ? payload.reason : 'viewer_request';
-                var forceFresh = !!payload.force_fresh;
-                console.log('[GW COOP] request_gw_campaign_snapshot from=' + msg.client.name + ' id=' + msg.client.id + ' reason=' + reason + ' forceFresh=' + forceFresh);
-                var freshSnapshotRequested = false;
-                var viewerRequest = msg.client.id !== self.creatorId;
+                var requestKind = payload.request_kind;
+                var initialSyncAlreadyRequested = false;
 
-                if (viewerRequest) {
-                    if (self.lastSnapshot && !self.lastSnapshotStale && !forceFresh) {
-                        self.sendSnapshotToClient(msg.client, reason);
+                console.log('[GW COOP] request_gw_campaign_snapshot from=' + msg.client.name + ' id=' + msg.client.id + ' reason=' + reason + ' requestKind=' + requestKind);
+
+                if (msg.client.id === self.creatorId) {
+                    return server.respond(msg).fail('Host does not request campaign snapshots through viewer path');
+                }
+
+                if (requestKind !== 'initial_sync' && requestKind !== 'action_fallback') {
+                    console.error('[GW COOP] invalid campaign snapshot request kind from client=' + msg.client.id + ' requestKind=' + requestKind);
+                    return server.respond(msg).fail('Invalid campaign snapshot request kind');
+                }
+
+                if (requestKind === 'initial_sync') {
+                    initialSyncAlreadyRequested = !!self.snapshotInitialSyncRequestedByClientId[msg.client.id];
+                    if (initialSyncAlreadyRequested) {
+                        var lastSnapshotAlreadySent = self.lastSnapshot
+                            && self.lastSnapshotSentSeqByClientId[msg.client.id] === self.lastSnapshot.seq;
+                        if (lastSnapshotAlreadySent) {
+                            // This is not an initial-load cache fallback. The matching
+                            // sent sequence proves this exact fresh snapshot already
+                            // reached this connection, whose new scene needs it again.
+                            // Re-arm the handler-installation gate before redelivery so
+                            // later campaign updates queue for that new scene.
+                            self.campaignUpdatesReadyByClientId[msg.client.id] = false;
+                            var snapshotRedelivered = self.sendSnapshotToClient(msg.client, 'repeat_initial_sync', true);
+                            console.log('[GW COOP] repeated initial campaign sync client=' + msg.client.id + ' snapshotRedelivered=' + snapshotRedelivered);
+                            return server.respond(msg).succeed({
+                                has_snapshot: true,
+                                fresh_snapshot_requested: false,
+                                initial_sync_already_requested: true,
+                                snapshot_redelivered: snapshotRedelivered,
+                                snapshot_request_in_flight: self.snapshotRequestInFlight,
+                                snapshot_seq: self.lastSnapshotSeq
+                            });
+                        }
+
+                        console.log('[GW COOP] repeated initial campaign sync has no previously delivered cached snapshot client=' + msg.client.id);
                     }
                     else {
-                        freshSnapshotRequested = self.requestFreshSnapshotFromHost(reason, msg.client, forceFresh);
+                        // Register the subscriber before asking the host. The host may
+                        // publish immediately in response to the request.
+                        self.snapshotInitialSyncRequestedByClientId[msg.client.id] = true;
+                        self.snapshotSubscribersByClientId[msg.client.id] = true;
                     }
+                }
+                else if (!self.snapshotSubscribersByClientId[msg.client.id]) {
+                    console.error('[GW COOP] action fallback requested before initial synchronization client=' + msg.client.id);
+                    return server.respond(msg).fail('Campaign snapshot action fallback requested before initial synchronization');
+                }
+
+                var freshSnapshotRequested = self.requestFreshSnapshotFromHost(reason, msg.client);
+                if (!freshSnapshotRequested && !self.snapshotRequestInFlight) {
+                    console.error('[GW COOP] cannot request fresh campaign snapshot without connected host client=' + msg.client.id);
+                    return server.respond(msg).fail('Cannot request fresh campaign snapshot without connected host');
                 }
 
                 server.respond(msg).succeed({
                     has_snapshot: !!self.lastSnapshot,
                     fresh_snapshot_requested: freshSnapshotRequested,
-                    cached_snapshot_sent: viewerRequest && !!self.lastSnapshot && !self.lastSnapshotStale && !forceFresh,
-                    snapshot_stale: self.lastSnapshotStale,
-                    snapshot_request_in_flight: viewerRequest && self.snapshotRequestInFlight,
+                    initial_sync_already_requested: initialSyncAlreadyRequested,
+                    snapshot_request_in_flight: self.snapshotRequestInFlight,
                     snapshot_seq: self.lastSnapshotSeq
                 });
+            },
+            gw_campaign_updates_ready: function(msg) {
+                if (msg.client.id === self.creatorId) {
+                    return server.respond(msg).fail('Host does not register campaign viewer update readiness');
+                }
+
+                if (!_.has(self.lastSnapshotSentSeqByClientId, msg.client.id)) {
+                    console.error('[GW COOP] campaign updates ready before initial snapshot client=' + msg.client.id);
+                    return server.respond(msg).fail('Campaign updates cannot be delivered before initial snapshot');
+                }
+
+                if (self.campaignUpdatesReadyByClientId[msg.client.id]) {
+                    console.log('[GW COOP] campaign updates already ready client=' + msg.client.id);
+                    return server.respond(msg).succeed({ flushed_count: 0, already_ready: true });
+                }
+
+                self.campaignUpdatesReadyByClientId[msg.client.id] = true;
+                var flushedCount = self.flushQueuedCampaignUpdates(msg.client);
+                var record = self.findCoopPlayerInventoryData(msg.client);
+                // Control messages were intentionally not queued. Reassert this state
+                // after the FIFO flush in case loading-scene control was superseded.
+                if (self.coopPlayerHasPendingTechCards(record)) {
+                    self.setClientLoading(msg.client, true, 'picking_tech_cards');
+                }
+
+                server.respond(msg).succeed({ flushed_count: flushedCount, already_ready: false });
+            },
+            gw_campaign_snapshot_publish_result: function(msg) {
+                if (msg.client.id !== self.creatorId) {
+                    return server.respond(msg).fail('Only host can acknowledge campaign snapshot publication');
+                }
+
+                var payload = msg.payload || {};
+                var requestId = payload.request_id;
+                if (!_.isFinite(requestId)) {
+                    return server.respond(msg).fail('Campaign snapshot publication result requires a numeric request id');
+                }
+
+                if (!_.isBoolean(payload.success)) {
+                    return server.respond(msg).fail('Campaign snapshot publication result requires a boolean success value');
+                }
+
+                if (requestId !== self.snapshotRequestInFlightId) {
+                    console.log('[GW COOP] stale campaign snapshot publication result requestId=' + requestId + ' activeRequestId=' + self.snapshotRequestInFlightId);
+                    return server.respond(msg).succeed({ stale: true });
+                }
+
+                if (payload.success) {
+                    self.clearSnapshotRequestInFlight('host_ack', requestId);
+                    console.log('[GW COOP] host acknowledged campaign snapshot publication requestId=' + requestId);
+                }
+                else {
+                    var failureReason = _.isString(payload.reason) ? payload.reason : 'host_nack';
+                    console.error('[GW COOP] host rejected campaign snapshot publication requestId=' + requestId + ' reason=' + failureReason);
+                    self.clearSnapshotRequestInFlight('host_nack', requestId);
+                    self.notifySnapshotPublishFailed(requestId, failureReason);
+                }
+
+                server.respond(msg).succeed({ stale: false });
             },
             set_loading: function(msg) {
                 var payload = msg.payload || {};
@@ -1270,55 +1738,115 @@ function GWCampaignModel(creator) {
                 }
 
                 var payload = msg.payload || {};
-                if (!_.isString(payload.commander) || !_.isString(payload.loadout_card_id) || !payload.inventory) {
+                if (!_.isString(payload.commander) || !_.isString(payload.loadout_card_id)) {
                     return server.respond(msg).fail('Invalid co-op player loadout');
                 }
 
-                if (!_.isArray(payload.inventory.cards) || !payload.inventory.cards.length || payload.inventory.cards[0].id !== payload.loadout_card_id || !_.isNumber(payload.inventory.maxCards) || payload.inventory.maxCards <= payload.inventory.cards.length) {
-                    return server.respond(msg).fail('Invalid co-op player loadout inventory: missing starting tech banks');
+                // One request at a time, so the host's answer matches the open request.
+                if (self.pendingLoadoutRequestByClientId[msg.client.id]) {
+                    return server.respond(msg).fail('A co-op loadout request is already open');
                 }
 
+                var host = self.getConnectedHost();
+                if (!host) {
+                    return server.respond(msg).fail('Host is not connected');
+                }
+
+                // Start-card unlocks are per player, so the viewer's list is accepted.
                 var unlockedStartCardIds = _.isArray(payload.unlocked_start_card_ids) ? payload.unlocked_start_card_ids : [];
-                var record = {
-                    playerId: msg.client.id,
-                    playerName: msg.client.name || payload.player_name,
+                self.pendingLoadoutRequestByClientId[msg.client.id] = {
+                    respond: server.respond(msg),
+                    client: msg.client,
                     commander: payload.commander,
                     loadoutCardId: payload.loadout_card_id,
-                    inventory: payload.inventory,
-                    unlockedStartCardIds: self.normalizeUnlockedStartCardIds(unlockedStartCardIds.concat([payload.loadout_card_id])),
-                    techCardDealCount: 0,
-                    updatedAt: payload.updated_at || Date.now()
+                    unlockedStartCardIds: self.normalizeUnlockedStartCardIds(unlockedStartCardIds.concat([payload.loadout_card_id]))
+                };
+                host.message({
+                    message_type: 'gw_campaign_player_loadout_requested',
+                    payload: {
+                        client_id: msg.client.id,
+                        commander: payload.commander,
+                        loadout_card_id: payload.loadout_card_id
+                    }
+                });
+            },
+            set_player_loadout_record: function(msg) {
+                if (msg.client.id !== self.creatorId) {
+                    return server.respond(msg).fail('Only host can build co-op player loadouts');
+                }
+
+                var payload = msg.payload || {};
+                var request = _.has(self.pendingLoadoutRequestByClientId, payload.client_id) ? self.pendingLoadoutRequestByClientId[payload.client_id] : undefined;
+                if (!request) {
+                    return server.respond(msg).fail('No open loadout request for client=' + payload.client_id);
+                }
+
+                delete self.pendingLoadoutRequestByClientId[payload.client_id];
+                var answer = function(error) {
+                    if (error)
+                        request.respond.fail(error);
+                    else
+                        request.respond.succeed();
+
+                    if (error && !_.isString(payload.error))
+                        server.respond(msg).fail(error);
+                    else
+                        server.respond(msg).succeed();
                 };
 
+                if (_.isString(payload.error)) {
+                    return answer('The host could not build loadout ' + request.loadoutCardId + ': ' + payload.error);
+                }
+
+                if (!self.isStartingInventory(payload.inventory, request.loadoutCardId)) {
+                    return answer('Invalid co-op player loadout inventory for ' + request.loadoutCardId);
+                }
+
+                var record = {
+                    playerId: request.client.id,
+                    playerName: request.client.name,
+                    commander: request.commander,
+                    loadoutCardId: request.loadoutCardId,
+                    inventory: payload.inventory,
+                    unlockedStartCardIds: request.unlockedStartCardIds,
+                    techCardDealCount: 0,
+                    updatedAt: Date.now()
+                };
                 if (!self.upsertCoopPlayerInventoryData(record)) {
-                    return server.respond(msg).fail('Failed to store co-op player loadout');
+                    return answer('Failed to store co-op player loadout');
                 }
 
                 self.lastSnapshotSeq += 1;
                 self.lastSnapshot.seq = self.lastSnapshotSeq;
 
-                server.broadcast({
+                self.broadcastCampaignUpdate({
                     message_type: 'gw_campaign_player_loadout',
                     payload: {
-                        client_id: msg.client.id,
-                        client_name: msg.client.name,
+                        client_id: request.client.id,
+                        client_name: request.client.name,
                         inventory_data: record
                     }
-                });
+                }, true);
 
-                if (!self.requestHostCoopPlayerTechCatchupIfNeeded(msg.client, 'loadout_complete')) {
-                    self.setClientLoading(msg.client, false, '');
+                if (!self.requestHostCoopPlayerTechCatchupIfNeeded(request.client, 'loadout_complete')) {
+                    self.setClientLoading(request.client, false, '');
                 }
 
-                msg.client.message({
+                // self.lastSnapshot.snapshot, sent in gw_campaign_loadout_complete
+                // below, already contains every inventory update written into the
+                // server's cached co-op player records. The server does not apply
+                // campaign actions or arbitrary operators to that cached snapshot,
+                // so those messages must remain queued for gw_play.
+                self.clearQueuedCampaignUpdates(request.client.id, true, 'loadout_complete');
+                request.client.message({
                     message_type: 'gw_campaign_loadout_complete',
                     payload: {
-                        client_id: msg.client.id,
+                        client_id: request.client.id,
                         snapshot: self.lastSnapshot.snapshot
                     }
                 });
 
-                server.respond(msg).succeed();
+                answer();
             },
             set_player_unlocked_start_cards: function(msg) {
                 if (msg.client.id === self.creatorId) {
@@ -1480,7 +2008,7 @@ function GWCampaignModel(creator) {
                 self.lastSnapshot.seq = self.lastSnapshotSeq;
 
                 _.forEach(updates, function(update) {
-                    server.broadcast({
+                    self.broadcastCampaignUpdate({
                         message_type: 'gw_campaign_player_pending_tech_cards',
                         payload: {
                             client_id: update.client.id,
@@ -1488,7 +2016,7 @@ function GWCampaignModel(creator) {
                             pendingTechCards: update.record.pendingTechCards,
                             updated_at: update.record.updatedAt
                         }
-                    });
+                    }, true);
 
                     self.setClientLoading(update.client, true, 'picking_tech_cards');
                 });
@@ -1519,10 +2047,6 @@ function GWCampaignModel(creator) {
                 var existingRecord = self.findCoopPlayerInventoryData(msg.client);
                 if (!existingRecord) {
                     return server.respond(msg).fail('Missing co-op player inventory data for tech card deletion');
-                }
-
-                if (!self.coopPlayerHasPendingTechCards(existingRecord)) {
-                    return server.respond(msg).fail('Co-op tech card deletion requires pending tech cards');
                 }
 
                 var inventory = existingRecord.inventory || {};
@@ -1652,16 +2176,23 @@ function GWCampaignModel(creator) {
                     host_name: msg.client.name,
                     snapshot: msg.payload && msg.payload.snapshot ? msg.payload.snapshot : undefined
                 };
-                self.snapshotRequestInFlight = false;
-                self.lastSnapshotStale = false;
+                var publishedRequestId = msg.payload && msg.payload.request_id;
+                if (_.isFinite(publishedRequestId)) {
+                    self.clearSnapshotRequestInFlight('snapshot_received', publishedRequestId);
+                }
+                else {
+                    // Host-initiated snapshots have no correlated request id, but
+                    // still satisfy any currently coalesced request.
+                    self.clearSnapshotRequestInFlight('unsolicited_snapshot_received');
+                }
 
                 self.updateControl();
                 self.requestAllHostCoopPlayerTechCatchups('snapshot_accepted');
                 console.log('[GW COOP] gw_campaign_snapshot accepted seq=' + self.lastSnapshotSeq + ' from host');
 
-                // Relay to every connected peer except host.
+                // Relay only to viewers that have announced their handler readiness.
                 _.forEach(self.getConnectedClients(), function(client) {
-                    if (client.id !== self.creatorId) {
+                    if (client.id !== self.creatorId && self.snapshotSubscribersByClientId[client.id]) {
                         self.sendSnapshotToClient(client, 'host_push');
                     }
                 });
@@ -1674,17 +2205,17 @@ function GWCampaignModel(creator) {
                 }
 
                 var payload = msg.payload || {};
-                self.lastSnapshotStale = true;
                 console.log('[GW COOP] gw_campaign_action type=' + payload.type + ' from host=' + msg.client.name);
 
                 _.forEach(self.getConnectedClients(), function(client) {
-                    if (client.id === self.creatorId)
+                    if (client.id === self.creatorId) {
                         return;
+                    }
 
-                    client.message({
+                    self.sendOrQueueCampaignUpdate(client, {
                         message_type: 'gw_campaign_action',
                         payload: payload
-                    });
+                    }, false);
                 });
 
                 server.respond(msg).succeed();
@@ -1806,13 +2337,41 @@ function GWCampaignModel(creator) {
             }
         };
 
+        campaignOperators.installHandlers(self, server, handlers);
         self.removeHandlers = server.setHandlers(handlers);
 
         utils.pushCallback(server, 'onConnect', function(onConnect, client, reconnect) {
-            if (!self.active)
+            if (!self.active) {
                 return onConnect;
+            }
 
             console.log('[GW COOP] gw_campaign onConnect client=' + client.name + ' id=' + client.id + ' reconnect=' + !!reconnect);
+
+            var clientData;
+            try {
+                clientData = JSON.parse(client.data);
+            }
+            catch (error) {
+                console.log('[GW COOP] gw_campaign rejecting client=' + client.name + ' id=' + client.id + ' reason=Bad Client data');
+                server.rejectClient(client, 'Bad Client data');
+                return onConnect;
+            }
+
+            if (!clientData || !_.isObject(clientData) || _.isArray(clientData)) {
+                console.log('[GW COOP] gw_campaign rejecting client=' + client.name + ' id=' + client.id + ' reason=Bad Client data');
+                server.rejectClient(client, 'Bad Client data');
+                return onConnect;
+            }
+
+            client.uberid = clientData.uberid;
+
+            // Check if the client is valid according to the bouncer (correct password, not blacklisted, etc.)
+            if (!bouncer.isPlayerValid(clientData.uberid, clientData.password, clientData.uuid, true)) {
+                console.log('[GW COOP] gw_campaign rejecting client=' + client.name + ' id=' + client.id + ' reason=Credentials are invalid');
+                server.rejectClient(client, 'Credentials are invalid');
+                return onConnect;
+            }
+
             if (!self.hasRoomForClient(client, reconnect)) {
                 console.log('[GW COOP] gw_campaign rejecting client=' + client.name + ' id=' + client.id + ' reason=No room');
                 server.rejectClient(client, 'No room');
@@ -1848,6 +2407,7 @@ function GWCampaignModel(creator) {
             clearTimeout(timeout);
         });
         self.viewerReconnectTimers = {};
+        self.clearSnapshotRequestInFlight('state_exit');
         self.clearAllPendingManifestTimeouts();
 
         _.forEachRight(self.disconnectCleanup, function(removeDisconnectHook) {

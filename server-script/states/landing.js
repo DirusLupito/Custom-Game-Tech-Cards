@@ -2,6 +2,7 @@ var console = require('console'); // temporary workaround
 var main = require('main');
 var server = require('server');
 var sim = require('sim');
+var sim_utils = require('sim_utils');
 var utils = require('utils');
 var _ = require('thirdparty/lodash');
 var vec = require('vec');
@@ -395,7 +396,7 @@ exports.enter = function(config) {
 
     var processPlanet = function (planet, index) {
         var planetConfig = config.game.system.planets[index];
-        var planetRadius = planetConfig.generator.radius;
+        var planetRadius = sim_utils.planetSizeRadius(planetConfig.generator);
 
         var maxZonesPerArmy;
         if (planetConfig.generator.landingZonesPerArmy > 0)

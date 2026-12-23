@@ -65,13 +65,34 @@ exports.enter = function() {
         server.beacon = undefined;
 
     utils.pushCallback(server, 'onConnect', function(onConnect, client, reconnect) {
+        // The first client to get past these checks becomes the owner. One that
+        // fails them is turned away on its own and the server keeps waiting.
         if (client.rejected)
         {
-            console.log("Rejected connection from misconfigured client, and shutting down.");
-            server.exit();
+            // Already rejected by an earlier onConnect handler (content_manager).
+            console.log("Rejected connection from misconfigured client; still waiting for an owner.");
+            return onConnect;
         }
-        else
-            main.setState(main.gameModes[main.gameMode] || main.states.lobby, client);
+
+        if (SERVER_PASSWORD)
+        {
+            var client_data = {};
+            try {
+                client_data = JSON.parse(client.data) || {};
+            }
+            catch (e) {
+                console.log('empty: unable to parse client.data');
+            }
+
+            if (client_data.password !== SERVER_PASSWORD)
+            {
+                console.log('empty: invalid credentials; still waiting for an owner.');
+                server.rejectClient(client, 'Credentials are invalid');
+                return onConnect;
+            }
+        }
+
+        main.setState(main.gameModes[main.gameMode] || main.states.lobby, client);
         return onConnect;
     });
     cleanup.push(function() { server.onConnect.pop(); });

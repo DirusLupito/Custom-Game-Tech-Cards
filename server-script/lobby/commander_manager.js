@@ -9,7 +9,6 @@ var default_commanders = _.map(['raptor_centurion', 'raptor_rallus', 'tank_aeson
 var commanders = [];
 var specObjectNameMap = {};
 var objectSpecPathMap = {};
-var knownCommanderSpecObjectNameMap = {};
 
 function updateCommanders() {
     commanders = file_utils.loadJsonBlocking('/pa/units/commanders/commander_list.json');
@@ -27,23 +26,17 @@ function updateCommanders() {
             specObjectNameMap[commander] = commanderData.catalog_object_name;
     });
 
-    // first update is known commanders
-
-    if ( _.size(knownCommanderSpecObjectNameMap) == 0) {
-        knownCommanderSpecObjectNameMap = specObjectNameMap;
-    }
-
     objectSpecPathMap = _.invert(specObjectNameMap);
 }
 
 updateCommanders();
+// first update is known commanders
+var knownCommanderSpecObjectNameMap = specObjectNameMap;
 
 function CommanderManager() {
     self = this;
 
-    self.update = function() {
-        updateCommanders();
-    }
+    self.update = updateCommanders;
 
     self.isKnownCommanderSpec = function(spec) {
         return !!knownCommanderSpecObjectNameMap[ spec ];
@@ -66,4 +59,5 @@ function CommanderManager() {
     };
 };
 
+exports.update = updateCommanders;
 exports.CommanderManager = CommanderManager;

@@ -45,6 +45,8 @@ $(document).ready(function () {
     };
 
     function updateUnitDetails(options){
+        if (!options.id)
+            return;
         $.get("/"+options.id).then(function(result){
             if(result.tools !== undefined){
                 _.forEach(result.tools, function(tool){
@@ -83,6 +85,10 @@ $(document).ready(function () {
         self.maxHealth = ko.observable(options.max_health);
         if(options.navigation !== undefined){
             self.moveSpeed = ko.observable(options.navigation.moveSpeed);
+        }
+        if(options.shield !== undefined){
+            self.maxShield = ko.observable(options.shield.max_health);
+            self.shieldRadius = ko.observable(options.shield.radius);
         }
 
         self.damage = ko.observable(options.damage);
@@ -160,6 +166,10 @@ $(document).ready(function () {
         self.dead = ko.observable(object.dead);
 
         self.radius = ko.observable(self.isSun() ? 5000 : object.radius);
+        // flat planets list their footprint ("2400 x 1600") instead of the radius
+        self.isFlat = ko.observable(object.shape === 'flat');
+        self.sizeText = ko.observable(self.isFlat() ? Math.round(object.width) + ' x ' + Math.round(object.length) : self.radius());
+        self.sizeTooltip = self.isFlat() ? '!LOC:Flat (width x length)' : '!LOC:Radius';
         self.name = ko.observable(object.name);
         self.image = ko.observable('coui://ui/main/shared/img/' + object.biome + '.png');
         self.imageSmall = ko.observable('coui://ui/main/shared/img/planets/small/' + object.biome + '.png');
@@ -782,6 +792,27 @@ $(document).ready(function () {
             api.panels.game_paused_panel && api.panels.game_paused_panel.message('ranked', newRankedValue);
         });
 
+        // Whole seconds before a disconnected army's time runs out, for the
+        // paused popup; 0 while nobody is away. Set from every control_state,
+        // the one in a reload's hello included. The deadline is kept on
+        // performance.now(), which a change of the system clock does not move.
+        self.disconnectSecondsLeft = ko.observable(0);
+        self.disconnectSecondsLeft.subscribe(function (seconds) {
+            api.panels.game_paused_panel && api.panels.game_paused_panel.message('disconnect_seconds_left', seconds);
+        });
+        var disconnectDeadline = null;
+        var disconnectTicker;
+        function tickDisconnect() {
+            self.disconnectSecondsLeft(disconnectDeadline === null ? 0 : Math.max(0, Math.ceil((disconnectDeadline - performance.now()) / 1000)));
+        }
+        self.setDisconnectTimeLeft = function (seconds) {
+            clearInterval(disconnectTicker);
+            disconnectDeadline = _.isNumber(seconds) ? performance.now() + seconds * 1000 : null;
+            tickDisconnect();
+            if (disconnectDeadline !== null)
+                disconnectTicker = setInterval(tickDisconnect, 250);
+        };
+
         self.allowCustomFormations = ko.observable(true);
         self.toggleCustomFormations = function () { self.allowCustomFormations(!self.allowCustomFormations()); };
 
@@ -806,40 +837,77 @@ $(document).ready(function () {
 
         self.economyHandicaps = ko.observable([]);
 
-        self.armyId = ko.observable();
+        // The army the server assigned this client (client.army_id in the state message). It decides which
+        // army controlSingleArmy asks for; it does not decide whether the UI is a player's or a viewer's.
+        self.assignedArmyId = ko.observable();
 
         self.players = ko.observableArray();
 
-        self.originalArmyIndex = ko.observable();
+        // The server's control bits for this client (control_bits, from ClientGame::connection_ControlBits),
+        // and the UI's own requests until the server's answer arrives.
+        self.playerControlFlags = ko.observableArray([]);
+
+        // The client is a player if and only if it controls an army that is not defeated; otherwise it is a
+        // viewer, and a replay is always viewed. With several such armies, its army is the highest index, the
+        // one ClientInterface::updateControlableArmySet makes the client's own (economy, commander). The server
+        // checks control on every order; this only decides what the UI shows.
         self.armyIndex = ko.computed(function () {
+            if (self.viewReplay())
+                return -1;
 
-            var armies = self.players(),
-                id = self.armyId(),
-                result = -1;
+            var control = self.playerControlFlags();
+            return _.findLastIndex(self.players(), function (army, i) { return control[i] && !army.defeated; });
+        });
+        self.armyId = ko.computed(function () {
+            var index = self.armyIndex();
+            return index === -1 ? undefined : self.players()[index].id;
+        });
 
-            _.forEach(armies, function (element, index) {
-                if (id === element.id)
-                    result = index;
-            });
-
-            if (result !== -1 && _.isUndefined(self.originalArmyIndex()))
-                self.originalArmyIndex(result);
-
-            return result;
+        // The last army the client played, kept after it stops controlling one: its defeat is this client's
+        // defeat, and a client that never played one is a pure spectator.
+        self.lastArmyIndex = ko.observable();
+        // Ext3h: "defeat screen only when the army you are in control off looses while you have control". A
+        // request of this client's that leaves its army out while the army lives (C, a vision pick) gives it up,
+        // so its later defeat is not this client's. The server's own removal of control on defeat comes before
+        // the army shows as defeated, so it cannot be told apart by timing; it does not go through here.
+        self.gaveUpLastArmy = ko.observable(false);
+        self.noteControlRequest = function (flags) {
+            var army = self.players()[self.lastArmyIndex()];
+            if (army && !army.defeated && !flags[self.lastArmyIndex()])
+                self.gaveUpLastArmy(true);
+        };
+        self.armyIndex.subscribe(function (index) {
+            if (index === -1)
+                return;
+            self.lastArmyIndex(index);
+            self.gaveUpLastArmy(false);
+            // A viewer starts in review mode (startObserverMode); playing an army ends it, as the server's
+            // state message does for an assigned army. A replay never gets here (armyIndex is -1).
+            self.reviewMode(false);
+        });
+        // The army the server assigned counts as played even if this page never saw it controlled: a defeated
+        // player who reloads the page is still defeated, not a spectator.
+        ko.computed(function () {
+            var id = self.assignedArmyId();
+            var index = _.findIndex(self.players(), function (army) { return army.id === id; });
+            if (index !== -1 && _.isUndefined(self.lastArmyIndex.peek()))
+                self.lastArmyIndex(index);
         });
         self.defeated = ko.computed(function () {
-            var index = self.originalArmyIndex();
-            if (_.isUndefined(index) || index === -1)
+            var index = self.lastArmyIndex();
+            if (_.isUndefined(index))
                 return false;
 
             var player = self.players()[index];
-
-            return player.defeated;
+            return !!player && player.defeated && self.armyIndex() === -1 && !self.gaveUpLastArmy();
         });
 
+        // A player the server assigned an army is never an always-spectator. lastArmyIndex alone is not enough
+        // while the page loads: server_state changes game_type (updateGameOptions) before army_state fills
+        // players(), so lastArmyIndex is still unset then. This relies on server_state writing assignedArmyId
+        // before it calls updateGameOptions.
         self.playerWasAlwaysSpectating = ko.computed(function () {
-            var index = self.originalArmyIndex();
-            return (_.isUndefined(index) || index === -1);
+            return _.isUndefined(self.lastArmyIndex()) && _.isUndefined(self.assignedArmyId());
         });
 
         self.singleHumanPlayer = ko.computed(function () {
@@ -877,7 +945,7 @@ $(document).ready(function () {
                 names: _.pluck(self.sendablePlayers(), 'name'),
                 ids: _.pluck(self.sendablePlayers(), 'id'),
                 commanders: _.pluck(self.sendablePlayers(), 'commanders'),
-                army_index: self.originalArmyIndex()
+                army_index: self.lastArmyIndex()
             };
         });
         self.playerData.subscribe((function () {
@@ -1113,7 +1181,8 @@ $(document).ready(function () {
                 self.showDefeat();
             }
             else {
-                audioModel.triggerRewindMusic();
+                // No rewind music here: taking control of another army is no transition (Ext3h), and a restart
+                // plays it from restart.
                 audioModel.setDefeated(false);
                 self.clearDefeat();
             }
@@ -1127,6 +1196,12 @@ $(document).ready(function () {
         self.playerContactMap.subscribe(function (value) {
             self.player.notifySubscribers();
         });
+
+        // The client draws the vision the server grants; every server state that takes change_vision_flags answers with vision_bits.
+        self.requestVisionFlags = function (flags) {
+            self.noteControlRequest(flags); // the server drops control of an army whose vision goes
+            self.send_message('change_vision_flags', { 'vision_flags': flags });
+        };
 
         self.showAllAvailableVisionFlags = ko.observable(false);
         self.visionSelectAll = function (from_server) {
@@ -1142,10 +1217,9 @@ $(document).ready(function () {
             self.playerVisionFlags(flags);
             self.showAllAvailableVisionFlags(true);
 
-            if (!_.isEqual(prev, self.playerVisionFlags()) && !from_server) {
-                self.send_message('change_vision_flags', { 'vision_flags': flags });
-                engine.call('vision.setVisionMask', JSON.stringify(flags));
-            }
+            // Update the panel optimistically; a vision_bits message replaces this with the server's grant.
+            if (!_.isEqual(prev, self.playerVisionFlags()) && !from_server)
+                self.requestVisionFlags(flags);
         };
         self.visionSelect = function (index, event) {
             var flags = [];
@@ -1168,10 +1242,20 @@ $(document).ready(function () {
             self.playerVisionFlags(flags);
             self.showAllAvailableVisionFlags(false);
 
-            if (!_.isEqual(prev, self.playerVisionFlags())) {
-                self.send_message('change_vision_flags', { 'vision_flags': flags });
-                engine.call('vision.setVisionMask', JSON.stringify(flags));
-            }
+            if (!_.isEqual(prev, self.playerVisionFlags()))
+                self.requestVisionFlags(flags);
+        };
+        // A whole vision vector from another panel (the devmode V column). It goes through the same path
+        // as the pickers above: showAllAvailableVisionFlags must follow the selection, or the vision_bits
+        // answer to a narrowed pick is replaced with select-all and every checkbox comes back on.
+        self.visionSetFlags = function (newFlags) {
+            var flags = _.map(newFlags, function (flag) { return flag ? 1 : 0; });
+
+            self.playerVisionFlags([]);
+            self.playerVisionFlags(flags);
+            self.showAllAvailableVisionFlags(_.all(flags) && flags.length >= self.players().length);
+
+            self.requestVisionFlags(flags);
         };
 
         self.playerVisionFlags = ko.observableArray([]);
@@ -1184,7 +1268,6 @@ $(document).ready(function () {
             return self.devMode() || self.reviewMode() || self.cheatAllowChangeVision() || self.sandbox();
         });
 
-        self.playerControlFlags = ko.observableArray([]);
         self.showPlayerControlFlags = ko.computed(function () {
             return self.devMode() || self.cheatAllowChangeControl() || self.sandbox();
         });
@@ -1195,7 +1278,7 @@ $(document).ready(function () {
             var isPlayerArmy;
 
             for (i = 0; i < self.armyCount() ; i++) {
-                isPlayerArmy = (self.armyId() === armies[i].id);
+                isPlayerArmy = (self.assignedArmyId() === armies[i].id);
                 self.playerVisionFlags()[i] = isPlayerArmy;
                 self.playerControlFlags()[i] = isPlayerArmy;
             }
@@ -1206,6 +1289,25 @@ $(document).ready(function () {
             self.send_message('change_control_flags', { 'control_flags': self.playerControlFlags() });
             self.send_message('change_vision_flags', { 'vision_flags': self.playerVisionFlags() });
         }
+
+        // A page that loads after the server sent control, as after a reload, shows that control (Ext3h: "The
+        // sandbox viewer should be seeing the player UI, not the viewer UI when he has control"). Asking for the
+        // assigned army instead would, in sandbox, move control back to it.
+        self.takeControl = function () {
+            engine.call('game.getControlBits').then(function (bits) {
+                var flags = JSON.parse(bits);
+                if (flags)
+                    self.playerControlFlags(flags);
+                else if (!self.reviewMode() && self.assignedArmyId() !== undefined)
+                    self.controlSingleArmy();
+            });
+        };
+
+        // The SANDBOX panel's C. The server's control bits answer it.
+        self.requestControlFlags = function (flags) {
+            self.noteControlRequest(flags);
+            self.playerControlFlags(flags);
+        };
 
 
         self.observerModeCalledOnce = ko.observable(false);
@@ -1218,7 +1320,8 @@ $(document).ready(function () {
                 return;
 
             //currently only the playing state on the server send available vision bits
-            if (self.mode() === "game_over" || self.mode() === "replay") {
+            var seed_available_vision = (self.mode() === "game_over" || self.mode() === "replay");
+            if (seed_available_vision) {
                 for (i = 0; i < self.armyCount() ; i++)
                     v_flags.push(1);
                 self.availableVisionFlags(v_flags);
@@ -1237,8 +1340,12 @@ $(document).ready(function () {
             self.playerControlFlags.notifySubscribers();
             self.showAllAvailableVisionFlags(true);
 
-            self.send_message('change_control_flags', { 'control_flags': self.playerControlFlags() });
-            self.send_message('change_vision_flags', { 'vision_flags': self.playerVisionFlags() });
+            // game_over and replay are the seeded modes, whose values the server cannot already have and
+            // so has to be told; elsewhere the server is the authority, and our copy can only lose information.
+            if (seed_available_vision) {
+                self.send_message('change_control_flags', { 'control_flags': self.playerControlFlags() });
+                self.requestVisionFlags(self.playerVisionFlags());
+            }
 
             self.reviewMode(true);
             self.observerModeCalledOnce(true);
@@ -1246,7 +1353,9 @@ $(document).ready(function () {
 
         self.canSave = ko.pureComputed(function() {
             var serverCanSave = (self.serverMode() === 'playing') || (self.serverMode() === 'game_over');
-            return (self.singleHumanPlayer() || self.gameOptions.sandbox()) && serverCanSave;
+            // minValidTime stays -1 until the commanders have landed; the server refuses a save before that (#1248)
+            var landed = self.minValidTime() >= 0;
+            return (self.singleHumanPlayer() || self.gameOptions.sandbox()) && serverCanSave && landed;
         });
 
         /*  Time  */
@@ -1426,7 +1535,16 @@ $(document).ready(function () {
         self.armyCount = ko.observable();
 
         self.isSpectator = ko.computed(function () {
-            return self.armyId() === undefined || self.defeated() || self.viewReplay();
+            return self.armyIndex() === -1; // see armyIndex
+        });
+
+        // Relations to the other armies are worked out from this client's army (processDiplomaticState). Knockout
+        // notifies subscribers in the order they subscribed, so this comes after isSpectator and player, which
+        // then already reflect the new army.
+        self.armyIndex.subscribe(function () {
+            _.forEach(self.players(), self.processDiplomaticState);
+            self.players.notifySubscribers();
+            self.updateShowEconSharing();
         });
 
         // allow spectators to use control groups
@@ -1883,7 +2001,7 @@ $(document).ready(function () {
         };
 
         self.abandon = function () {
-            self.resetGameInfo();
+            var reset = self.resetGameInfo();
             var removeDeferred = $.Deferred();
             $.when(self.haveUberNet() && api.net.removePlayerFromGame()).always(removeDeferred.resolve);
 
@@ -1904,9 +2022,9 @@ $(document).ready(function () {
                     surrenderDeferred.reject();
                 }, 3000);
 
-                return $.when(removeDeferred, surrenderDeferred);
+                return $.when(reset, removeDeferred, surrenderDeferred);
             } else {
-                return removeDeferred.promise();
+                return $.when(reset, removeDeferred);
             }
         }
 
@@ -3640,7 +3758,7 @@ $(document).ready(function () {
                 holodeck.beginControlCamera();
                 input.capture(holodeck.div, function (event) {
                     scaleMouseEvent(event);
-                    var mouseDone = ((event.type === 'mouseup') && (mdevent.button === 1));
+                    var mouseDone = ((event.type === 'mouseup') && (event.button === 1));
                     var escKey = ((event.type === 'keydown') && (event.keyCode === keyboard.esc));
                     if (mouseDone || escKey) {
                         input.release();
@@ -3707,6 +3825,7 @@ $(document).ready(function () {
                 });
             }
             army.allies = allies;
+            army.stateToPlayer = ''; // a viewer has no relation to any army
             if (!self.isSpectator()) {
                 army.stateToPlayer = army.diplomaticState && army.diplomaticState[self.armyId()] ? army.diplomaticState[self.armyId()].state : 'self';
                 if (!(army.stateToPlayer === 'allied' || army.stateToPlayer === 'allied_eco')) {
@@ -3764,6 +3883,9 @@ $(document).ready(function () {
             return {
                 cheatVision: self.devMode() || self.cheatAllowChangeVision() || self.sandbox(),
                 cheatControl: self.devMode() || self.cheatAllowChangeControl() || self.sandbox(),
+                // change_control_flags is honoured only while a sandbox game plays (playing_shared.js, sandbox_playing.js);
+                // game_over and replay have no handler for it.
+                serverAcceptsControl: self.sandbox() && _.contains(['playing', 'sandbox_playing'], self.serverMode()),
                 players: self.sendablePlayers(),
                 vision: self.playerVisionFlags(),
                 control: self.playerControlFlags()
@@ -3938,6 +4060,34 @@ $(document).ready(function () {
         self.resetGameInfo = function() {
             self.reconnectToGameInfo(undefined);
             self.resetLobbyInfo();
+            if (!gwTechCardsActive()) {
+                return $.when();
+            }
+
+            gwTechCardsActive(false);
+            gwCampaignUnitSpecTag('.player');
+
+            var reset = $.Deferred();
+            var timeout = setTimeout(function() {
+                reset.reject('Timed out waiting for the unit spec tag to clear.');
+            }, 3000);
+            var checkTag = function() {
+                api.game.getUnitSpecTag().then(function(tag) {
+                    if (tag === '') {
+                        reset.resolve();
+                    } else if (reset.state() === 'pending') {
+                        setTimeout(checkTag, 50);
+                    }
+                }, reset.reject);
+            };
+            reset.always(function() {
+                clearTimeout(timeout);
+            }).fail(function(reason) {
+                console.error('[GW TECH] Could not clear the unit spec tag on exit: ' + reason);
+            });
+            api.game.setUnitSpecTag('');
+            checkTag();
+            return reset.promise();
         };
 
         self.togglePOV = function(forcePrimary) {
@@ -4000,66 +4150,158 @@ $(document).ready(function () {
         }
 
                 
+        // Commander markers on the planets panel: which planets each tracked army's commanders
+        // are on, sent once a second. Spectators track every army, players every army that is
+        // not hostile.
+        //
+        // getArmyUnits walks every entity in the world and returns every unit id of the army,
+        // so finding commanders with it per army per planet every second stuttered games with
+        // several allied armies (#385). Commanders are found with it only until each army's
+        // are known; after that one getUnitState call for the cached ids gives their planets.
+        // Commanders spawn a few seconds after their army lands and stock games make no new
+        // ones, so an army is scanned every second while it is short of commanders, for
+        // COMMANDER_SCAN_FAST_LIMIT scans after landing, then every COMMANDER_SCAN_SLOW_MS.
+        // An id stays cached only while getUnitState reports a live commander of that army
+        // (army index and a spec from its commanders list). Others are dropped, so a dead,
+        // unseen or replaced commander puts the army back on the scan schedule above and one
+        // that appears later under a new id is found.
+        var COMMANDER_TRACK_MS = 1000;
+        var COMMANDER_SCAN_FAST_LIMIT = 30;
+        var COMMANDER_SCAN_SLOW_MS = 10000;
+        var COMMANDER_CALL_TIMEOUT_MS = 5000;
+
         self.playerCommanderIds = {}
+        var commanderScans = {};
+        var commanderPositionsSince = 0;
 
         self.planetComMessage = []
 
-        self.checkPlayerPlanet = function(){
-            var armyId = undefined;
-            if(self.isSpectator()){
-                for(var i = 0;i<self.players().length;i++){
-                    if(self.playerCommanderIds[i] == undefined){self.playerCommanderIds[i] = []}
-                    primaryColor = self.players()[i].color;
-                    commanders = self.players()[i].commanders;
-                    armyId = i;
-                    self.sendPlayerComData(armyId, primaryColor, commanders)
-                }
+        var trackedCommanderArmies = function () {
+            var spectator = self.isSpectator();
+            var tracked = [];
+            _.forEach(self.players(), function (army, index) {
+                if (spectator || army.stateToPlayer !== 'hostile')
+                    tracked.push({ index: index, army: army });
+            });
+            return tracked;
+        };
+
+        var commanderScanFor = function (index) {
+            var scan = commanderScans[index];
+            if (!scan) {
+                scan = commanderScans[index] = { since: 0, last: 0, shortScans: 0 };
+                self.playerCommanderIds[index] = self.playerCommanderIds[index] || [];
             }
-            else{
-                for(var i = 0;i<self.players().length;i++){
-                    if(self.playerCommanderIds[i] == undefined){self.playerCommanderIds[i] = []}
-                    primaryColor = self.players()[i].color;
-                    commanders = self.players()[i].commanders;
-                    armyId = i;
-                    if(self.players()[i].stateToPlayer !== "hostile"){
-                        self.sendPlayerComData(armyId, primaryColor, commanders)
+            return scan;
+        };
+
+        var needsCommanderScan = function (index, army, now) {
+            if (army.defeated || army.landing)
+                return false;
+            var scan = commanderScanFor(index);
+            if (scan.since && now - scan.since < COMMANDER_CALL_TIMEOUT_MS)
+                return false;
+            var specs = army.commanders || [];
+            if (!specs.length || self.playerCommanderIds[index].length >= specs.length)
+                return false;
+            if (scan.shortScans < COMMANDER_SCAN_FAST_LIMIT)
+                return true;
+            return now - scan.last >= COMMANDER_SCAN_SLOW_MS;
+        };
+
+        var scanForCommanders = function (index, army, now) {
+            var scan = commanderScanFor(index);
+            var specs = army.commanders || [];
+            var planets = self.planetListState().planets.length;
+            var remaining = planets;
+            var started = now;
+            scan.since = now;
+            scan.last = now;
+            if (!remaining) {
+                scan.since = 0;
+                return;
+            }
+            var finish = function () {
+                if (--remaining || scan.since !== started)
+                    return;
+                scan.since = 0;
+                var specsNow = (self.players()[index] || army).commanders || specs;
+                if (self.playerCommanderIds[index].length < specsNow.length)
+                    scan.shortScans++;
+            };
+            // One call per planet: getArmyUnits(index, -1) matches only units with no planet.
+            for (var planet = 0; planet < planets; planet++) {
+                api.getWorldView(0).getArmyUnits(index, planet).then(function (result) {
+                    _.forEach(specs, function (spec) {
+                        if (result && result[spec] !== undefined)
+                            self.playerCommanderIds[index] = _.uniq(self.playerCommanderIds[index].concat(result[spec]));
+                    });
+                    finish();
+                }, finish);
+            }
+        };
+
+        var sendCommanderPlanets = function (tracked, now) {
+            var ids = [];
+            var owners = [];
+            _.forEach(tracked, function (entry) {
+                _.forEach(self.playerCommanderIds[entry.index] || [], function (id) {
+                    ids.push(id);
+                    owners.push(entry);
+                });
+            });
+            var send = function (message) {
+                self.planetComMessage = message;
+                api.Panel.message('planets', 'playerCommander', self.planetComMessage);
+            };
+            if (!ids.length) {
+                send([]);
+                return;
+            }
+            if (commanderPositionsSince && now - commanderPositionsSince < COMMANDER_CALL_TIMEOUT_MS)
+                return;
+            commanderPositionsSince = now;
+            api.getWorldView(0).getUnitState(ids).then(function (result) {
+                commanderPositionsSince = 0;
+                var message = [];
+                _.forEach(ids, function (id, i) {
+                    var unitState = result && result[i];
+                    var owner = owners[i];
+                    var commander = unitState && unitState.unit_spec && unitState.health !== 0 &&
+                        unitState.army === owner.index && _.contains(owner.army.commanders || [], unitState.unit_spec);
+                    if (!commander) {
+                        // Gone, out of sight, dead and not yet removed, or no longer this
+                        // army's commander: no marker, and rescan for the army's commanders.
+                        self.playerCommanderIds[owner.index] = _.without(self.playerCommanderIds[owner.index] || [], id);
+                        return;
                     }
-                }
-            }
-        
-            
-            _.delay(function(){ api.Panel.message('planets', 'playerCommander', self.planetComMessage); self.planetComMessage = [];}, 500)
-            _.delay(self.checkPlayerPlanet, 1000)
-        }
-
-        self.sendPlayerComData = function(armyId, armyColor, commanders){
-            self.playerCommanderIds[armyId] = [];
-            var planets = self.planetListState().planets;
-            for(var i = 0;i<planets.length;i++){
-                        api.getWorldView(0).getArmyUnits(armyId,i).then(function(result){
-                            _.map(commanders, function(commander){
-                                if(result[commander] !== undefined){
-                                    self.playerCommanderIds[armyId] = _.uniq( self.playerCommanderIds[armyId].concat(result[commander]))
-                                }
-                            })
-                        
-                        })
-            }       
-            _.delay(self.finishSendingComData, 200, armyId, armyColor)
-        }
-
-        self.finishSendingComData = function(armyId, armyColor){
-            api.getWorldView(0).getUnitState( self.playerCommanderIds[armyId]).then(function(result){
-                var message = []
-                _.forEach(result,function(unitState){
+                    if (unitState.planet === undefined)
+                        return;
                     message.push({
                         planet: unitState.planet,
-                        color: armyColor
-                    })
-                })
-                self.planetComMessage = self.planetComMessage.concat(message)
-            })
+                        color: owner.army.color
+                    });
+                });
+                send(message);
+            }, function () {
+                commanderPositionsSince = 0;
+            });
+        };
+
+        self.checkPlayerPlanet = function () {
+            _.delay(self.checkPlayerPlanet, COMMANDER_TRACK_MS);
+            var now = _.now();
+            var tracked = trackedCommanderArmies();
+            _.forEach(tracked, function (entry) {
+                if (needsCommanderScan(entry.index, entry.army, now))
+                    scanForCommanders(entry.index, entry.army, now);
+            });
+            sendCommanderPlanets(tracked, now);
         }
+
+        // No-ops, kept so mods that call or override them still load; commander tracking is checkPlayerPlanet above.
+        self.sendPlayerComData = function (armyId, armyColor, commanders) {};
+        self.finishSendingComData = function (armyId, armyColor) {};
 
         self.createCustomSpecialWeaponAlert = function(type,planet){
             if(type == "smashPlanet"){
@@ -4129,7 +4371,7 @@ $(document).ready(function () {
         switch (model.mode())
         {
             case 'landing':
-                if (client.landing_position || model.isSpectator()) {
+                if (client.landing_position || model.assignedArmyId() === undefined) {
                     model.landingOk();
                     model.setMessage({
                         message: loc('!LOC:Waiting for other players to select a spawn location.')
@@ -4184,9 +4426,9 @@ $(document).ready(function () {
             model.setMessage('');
 
             if (msg.data.client && msg.data.client.hasOwnProperty('army_id'))
-                model.armyId(msg.data.client.army_id);
+                model.assignedArmyId(msg.data.client.army_id);
             else
-                model.armyId(undefined);
+                model.assignedArmyId(undefined);
 
             if (msg.data.client && _.isString(msg.data.client.gw_campaign_role))
                 model.gwCampaignRole(msg.data.client.gw_campaign_role);
@@ -4206,8 +4448,7 @@ $(document).ready(function () {
             if (msg.data.armies) {
                 if ((msg.state !== 'replay') && (msg.state !== 'load_replay')) {
                     engine.call('execute', 'army_id', JSON.stringify({
-                        army_id: model.armyId() === undefined ? -1 : model.armyId(),
-                        army_list: _.map(msg.data.armies, function (army) { return army.id; })
+                        army_id: model.assignedArmyId() === undefined ? -1 : model.assignedArmyId()
                     }));
                 }
 
@@ -4247,12 +4488,14 @@ $(document).ready(function () {
                         api.audio.playSoundAtLocation('/VO/Computer/gamestart', 0, 0, 0);
                     }
 
-                    if (!model.reviewMode() && model.armyId() !== undefined)
-                        model.controlSingleArmy();
+                    model.takeControl();
                     break;
 
                 case 'playing':
-                    handlers.control_state(msg.data.control);
+                    // The countdown comes in the per-client part (playing.js getClientState).
+                    handlers.control_state(_.assign({}, msg.data.control, {
+                        disconnect_time_left_s: msg.data.client.disconnect_time_left_s
+                    }));
                     if (model.showLanding()) {
                         api.audio.playSound('/SE/UI/UI_commander_launch');
 
@@ -4266,8 +4509,7 @@ $(document).ready(function () {
                     model.showLanding(false);
                     model.mode('default');
                     model.forceResumeAfterReview(true);
-                    if (!model.reviewMode() && model.armyId() !== undefined)
-                        model.controlSingleArmy();
+                    model.takeControl();
 
                     break;
 
@@ -4340,7 +4582,7 @@ $(document).ready(function () {
     /* indicates player has been brought back by rewinding time. */
     handlers.resurrection = function (payload) {
         model.reviewMode(false);
-        model.armyId(payload.army_id);
+        model.assignedArmyId(payload.army_id);
     }
 
     handlers.zoom_level = function (payload) {
@@ -4602,7 +4844,7 @@ $(document).ready(function () {
     handlers.army_state = function (armies) {
         var i;
         var army;
-        var observer = model.armyId() === undefined;
+        var observer = model.assignedArmyId() === undefined;
         var replayArmyCount = 0;
         var landing = false;
 
@@ -4633,7 +4875,7 @@ $(document).ready(function () {
                 replayArmyCount++;
             }
 
-            if (army.defeated && army.id === model.armyId())
+            if (army.defeated && army.id === model.assignedArmyId())
                 observer = true;
         }
 
@@ -4663,6 +4905,8 @@ $(document).ready(function () {
             model.simSpeedMultiplier(payload.sim_speed_multiplier);
 
         model.paused(payload.paused);
+        // A control_state without the figure (game_over's) stops the countdown.
+        model.setDisconnectTimeLeft(payload.disconnect_time_left_s);
         model.restart(payload.restart);
         model.viewReplay(payload.view_replay);
         model.malformed(payload.malformed);
@@ -4692,7 +4936,7 @@ $(document).ready(function () {
         engine.call('pop_mouse_constraint_flag');
         engine.call("game.allowKeyboard", true);
 
-        model.resetGameInfo();
+        var reset = model.resetGameInfo();
 
         if (payload.disconnect) {
             var navAway = function() {
@@ -4702,10 +4946,7 @@ $(document).ready(function () {
                 model.navToUrl( payload.url );
             };
 
-            if (model.haveUberNet())
-                api.net.removePlayerFromGame().always(navAway);
-            else
-                navAway();
+            $.when(reset, model.haveUberNet() && api.net.removePlayerFromGame()).always(navAway);
         }
         else
             model.navToUrl( payload.url );
@@ -4715,9 +4956,16 @@ $(document).ready(function () {
 
     handlers.vision_bits = function (payload) {
         model.availableVisionFlags(payload);
-        model.playerVisionFlags(model.availableVisionFlags());
+        // A copy: controlSingleArmy edits playerVisionFlags in place, and it must not be the server's array.
+        model.playerVisionFlags(model.availableVisionFlags().slice(0));
         if (model.showAllAvailableVisionFlags())
             model.visionSelectAll(true);
+    };
+
+    // The server's control bits, forwarded by the client whenever they arrive (ClientGame::connection_ControlBits).
+    // They replace the UI's own requests, so whether the UI shows a player or a viewer follows the server.
+    handlers.control_bits = function (payload) {
+        model.playerControlFlags(payload);
     };
 
     handlers['time_bar.close'] = function() {
@@ -4837,6 +5085,10 @@ $(document).ready(function () {
     handlers['query.tutorial'] = function()
     {
         return model.tutorial();
+    };
+
+    handlers['query.gw_tech'] = function() {
+        return { active: gwTechCardsActive(), unit_spec_tag: gwCampaignUnitSpecTag() };
     };
 
     handlers['query.action_keybinds'] = function() { return model.actionKeybinds(); }

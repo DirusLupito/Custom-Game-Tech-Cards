@@ -653,7 +653,8 @@ $(document).ready(function()
             && _.isFunction(communityModsManager.installedMods)
             && communityModsManager.installedMods
             && _.isFunction(communityModsManager.installedMods.valueHasMutated)
-            && _.isFunction(communityModsManager.remountClientMods);
+            && _.isFunction(communityModsManager.mountClientMods)
+            && _.isFunction(communityModsManager.mountServerMods);
 
         if (!canRestrictClientMods) {
             return $.when(work());
@@ -684,6 +685,26 @@ $(document).ready(function()
         });
 
         var requiredLookup = buildRequiredLookupWithDependencies(requiredIdentifiers, installedClientModsById);
+        var needsRemount = _.some(clientEnabledBefore, function(enabled, identifier) {
+            return enabled !== !!requiredLookup[identifier];
+        });
+        if (!needsRemount) {
+            return $.when(work());
+        }
+
+        var remountForTech = function() {
+            var unmounted = $.Deferred();
+            api.file.unmountAllMemoryFiles().then(unmounted.resolve, unmounted.reject);
+            return unmounted.then(function() {
+                return communityModsManager.mountServerMods();
+            }).then(function() {
+                return communityModsManager.mountClientMods();
+            }).then(function() {
+                var mounted = $.Deferred();
+                api.mods.mountModFileData().then(mounted.resolve, mounted.reject);
+                return mounted.promise();
+            });
+        };
 
         _.forEach(installedMods, function(mod) {
             if (!mod || mod.context !== 'client') {
@@ -715,7 +736,7 @@ $(document).ready(function()
             });
 
             communityModsManager.installedMods.valueHasMutated();
-            communityModsManager.remountClientMods().then(function() {
+            remountForTech().then(function() {
                 onRestored();
             }, function(restoreReason) {
                 done.reject('Unable to restore client mods after tech-card cook: ' +
@@ -724,7 +745,7 @@ $(document).ready(function()
             });
         };
 
-        communityModsManager.remountClientMods().then(function() {
+        remountForTech().then(function() {
             $.when(work()).then(function() {
                 var workArgs = arguments;
                 restoreClientMods(function() {
@@ -2892,10 +2913,9 @@ $(document).ready(function()
                     var unitSpecTag = (_.has(payload, 'unit_spec_tag') && _.isString(payload.unit_spec_tag))
                         ? payload.unit_spec_tag
                         : '.player';
-                    var gwTechCardsActive = ko.observable(false).extend({ session: 'gw_tech_cards_active' });
                     var gwCampaignUnitSpecTag = ko.observable('.player').extend({ session: 'gw_campaign_unit_spec_tag' });
 
-                    gwTechCardsActive(true);
+                    self.gwTechCardsActiveSession(true);
                     gwCampaignUnitSpecTag(unitSpecTag);
                     api.game.setUnitSpecTag(unitSpecTag);
                     self.gwTechConfigMounted(true);
@@ -3676,14 +3696,48 @@ $(document).ready(function()
               });
             };
 
+            var quellerPersonalityNames = function () {
+              var personalities = self.aiPersonalities();
+              return _.filter(filterValidPersonalities(self.aiPersonalityNames()), function (name) {
+                return _.startsWith(personalities[name].ai_path, "/pa/ai_queller/");
+              });
+            };
+
+            var quellerUberPersonalityNames = function () {
+              return _.filter(quellerPersonalityNames(), function (name) {
+                return _.startsWith(name, "qUber");
+              });
+            };
+
+            var chooseQuellerUber = function () {
+              return _.sample(quellerUberPersonalityNames());
+            };
+
+            // Uber has far more variants than the other difficulties, so pick a
+            // single Uber to stand alongside them rather than letting it dominate.
+            var chooseQueller = function () {
+              var nonUber = _.difference(quellerPersonalityNames(), quellerUberPersonalityNames());
+              return _.sample(nonUber.concat(chooseQuellerUber()));
+            };
+
+            var chooseAny = function () {
+              return _.sample(filterValidPersonalities(self.aiPersonalityNames()));
+            };
+
+            var randomPersonalities = {
+              Random: chooseAny,
+              qRandom: chooseQueller,
+              qUberRandom: chooseQuellerUber
+            };
+
             _.forEach(model.armies(), function (army) {
               _.forEach(army.slots(), function (slot) {
-                if (slot.ai() === true && slot.aiPersonality() === "Random") {
-                  var availablePersonalities = filterValidPersonalities(
-                    self.aiPersonalityNames()
-                  );
-                  var chosenPersonality = _.sample(availablePersonalities);
-                  slot.aiPersonality(chosenPersonality);
+                var personality = slot.aiPersonality();
+                if (slot.ai() === true && _.has(randomPersonalities, personality)) {
+                  var choose = randomPersonalities[personality];
+                  var chosenPersonality = choose();
+                  if (chosenPersonality)
+                    slot.aiPersonality(chosenPersonality);
                 }
               });
             });
@@ -3863,7 +3917,9 @@ api.debug.log(personality);
 
             if (planetSpec) {
 
-                if (planetSpec.radius) {
+                if (planetSpec.shape === 'flat') {
+                    tooltip = tooltip + 'Flat ' + Math.round(planetSpec.width) + ' x ' + Math.round(planetSpec.length) + '<br />';
+                } else if (planetSpec.radius) {
                     tooltip = tooltip + 'Radius: ' + planetSpec.radius + '<br />';
                 }
 
@@ -4753,7 +4809,8 @@ api.debug.log(personality);
                     {
                         result.planet.symmetricalMetal = !!self.symmetricalOption();
                         result.planet.symmetricalStarts = !!self.symmetricalOption();
-                        result.planet.symmetryType = self.symmetricalOption() ? 'terrain and CSG' : 'none';
+                        result.planet.symmetricalTerrain = !!self.symmetricalOption();
+                        result.planet.symmetricalCsg = !!self.symmetricalOption();
                     }
                 }
 

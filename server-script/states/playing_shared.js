@@ -111,6 +111,13 @@ exports.import = function(context) {
 
         var allow_save = (server.clients.length === 1) || !!self.game_options.sandbox;
 
+        /* before the commanders land (sim.enableSave) a save has no time it can
+           resume at, and loading it is refused (#1248), so don't write one */
+        if (allow_save && sim.getValidTimeRange().min < 0) {
+            console.log('write_replay refused: the commanders have not landed yet');
+            allow_save = false;
+        }
+
         if (allow_save && msg.payload.name) {
             if (self.modifyControlState)
                 self.modifyControlState({ saving: true });
@@ -193,7 +200,9 @@ exports.import = function(context) {
         if (self.checkControlState && self.checkControlState('malformed'))
             return;
 
-        var allow_vision = !!self.game_options.sandbox;
+        // A replay viewer is a spectator even when the replay lists them as a player who was still alive
+        // (their own replay, or any local one: offline client ids repeat), so view_replay always allows it.
+        var allow_vision = !!self.game_options.sandbox || !!(self.checkControlState && self.checkControlState('view_replay'));
         if (self.players) {
             var player = self.players[msg.client.id];
             var spectator = !player || (player.army && player.army.defeated) || player.has_surrendered;
@@ -319,8 +328,7 @@ exports.import = function(context) {
                         sim: simArmy,
                         ai: _.filter(army.slots, function (slot) { return slot.ai; }),
                         commanders: [],
-                        players: [],
-                        disconnectAt: null
+                        players: []
                     };
                     self.armies.push(armyState);
                 }

@@ -23,7 +23,7 @@ $(document).ready(function () {
         self.selection = ko.observable({});
         self.changingSelection = ko.observable(false); /* raises to true while we're binding a new selection to suppress sound effect subscriptions */
         self.gwCoopMode = ko.observable(false).extend({ session: 'gw_coop_mode' });
-        self.gwTechCardsActive = ko.observable(false).extend({ session: 'gw_tech_cards_active' });
+        self.gwTechCardsActive = ko.observable(false);
         self.gwCampaignUnitSpecTag = ko.observable('.player').extend({ session: 'gw_campaign_unit_spec_tag' });
         self.gwCoopResolutionLogSeen = {};
 
@@ -481,8 +481,15 @@ $(document).ready(function () {
             $(window).focus(function() { self.active(true); });
             $(window).blur(function() { self.active(false); });
 
-            if (_.size(self.unitSpecs()) == 0)
-                engine.call('request_spec_data' , api.Panel.pageId);
+            api.Panel.query(api.Panel.parentId, 'query.gw_tech').then(function(tech) {
+                if (tech.active) {
+                    self.gwCampaignUnitSpecTag(tech.unit_spec_tag);
+                    self.gwTechCardsActive(true);
+                }
+                if (_.size(self.unitSpecs()) === 0) {
+                    engine.call('request_spec_data', api.Panel.pageId);
+                }
+            });
 
             api.Panel.query(api.Panel.parentId, 'query.action_keybinds').then(self.keybinds);
             api.Panel.query(api.Panel.parentId, 'query.action_state').then(self.state);

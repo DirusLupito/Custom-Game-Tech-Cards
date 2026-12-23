@@ -1,6 +1,7 @@
 var main = require('main');
 var server = require('server');
 var sim = require('sim');
+var sim_utils = require('sim_utils');
 var utils = require('utils');
 var _ = require('thirdparty/lodash');
 
@@ -70,7 +71,7 @@ function createLandingZones(config) {
     var planet_zones = {};
     _.forEach(sim.planets, function (planet, index) {
         var planetConfig = config.system.planets[index];
-        var planetRadius = planetConfig.generator.radius;
+        var planetRadius = sim_utils.planetSizeRadius(planetConfig.generator);
 
         var maxZonesPerArmy = Math.min(Math.ceil(planetRadius / 300), 4);
 

@@ -238,17 +238,26 @@ function isAI(army) {
     return !!result
 }
 
-function isGwCampaignHostArmy(army) {
-    if (!isGwCampaignCoopMatch() || !army)
-        return false;
-
-    var hostId = normalizeClientId(game_options && game_options.gw_campaign_host_id);
-    if (!hostId)
-        return false;
-
-    return _.some(army.players || [], function(player) {
-        return normalizeClientId(player && player.client && player.client.id) === hostId;
+function hasUndefeatedAlliedHumanArmy(army) {
+    return _.some(armies, function (target) {
+        return target !== army
+                && !target.defeated
+                && !isAI(target)
+                && isAlly(army, target);
     });
+}
+
+function defeatAlliedAiArmies(army) {
+    console.log('player died, so delete all their allied AI subcommanders.');
+    var allies = _.filter(armies, function (target) {
+        if (!isAlly(army, target) || target.defeated) {
+            return false;
+        }
+
+        return isAI(target);
+    });
+
+    _.forEach(allies, defeatArmy);
 }
 
 function spawnEffect(config) {
@@ -278,12 +287,49 @@ function spawnEffect(config) {
 }
 
 function selfDestructArmy(army) {
-    if (client_state.ranked) {
-        sim.paused = false;
-        client_state.control.paused = sim.paused;
-        updateControlState();
-    }
     _.forEach(army.commanders, function (commander) { commander.dead = true; });
+}
+
+// The pause while armies are away, and one control_state carrying it and the
+// countdown. An army counts as away while its disconnect timer runs.
+function updateDisconnectState() {
+    var should_be_paused = _.any(armies, function (army) { return !!army.disconnect; });
+
+    /* always pause the game when someone disconnects, but don't automatically unpause unless they are playing ranked. */
+    if (should_be_paused !== sim.paused && (should_be_paused || client_state.ranked))
+        setPause(should_be_paused);
+    else
+        updateControlState();
+}
+
+// dev_delete_my_units (--dev-commands only): kills every unit of the sender's
+// army at once, commanders included, so the army is defeated through the same
+// path as losing it in battle. The kill is per army; with one player in the
+// game (checked below) that army is the sender's alone. Test drivers use it to force a defeat
+// (tools/test-tools/pa-lifecycle.mjs, #891). Single-player only, like
+// set_sim_speed_multiplier: refused with more than one player in the game, in
+// a replay and in a ranked game, so a modded client in someone's hosted game
+// cannot wipe a shared army.
+function playerMsg_devDeleteMyUnits(msg) {
+    var response = server.respond(msg);
+
+    if (_.size(players) > 1 || checkControlState('view_replay') || client_state.ranked)
+        return response.fail("dev_delete_my_units is single-player only");
+
+    var player = players[msg.client.id];
+    if (!player || !player.army)
+        return response.fail("Player has no army");
+
+    var armyIndex = player.army.index;
+    var killed = 0;
+    _.forEach(sim.units, function (unit) {
+        if (unit.army && unit.army.index === armyIndex && !unit.dead) {
+            unit.dead = true;
+            ++killed;
+        }
+    });
+    console.log('dev_delete_my_units: army ' + armyIndex + ', ' + killed + ' unit(s)');
+    response.succeed({ killed: killed });
 }
 
 function checkArmySurrender(army) {
@@ -293,8 +339,14 @@ function checkArmySurrender(army) {
 
     if (everyone_surrendered) {
         var commanders_spawned = army.commanders.length > 0;
-        if (commanders_spawned)
+        if (commanders_spawned) {
             selfDestructArmy(army);
+            // Ranked: resume once nobody else is away. Not in unranked, where a
+            // player may have resumed by hand while someone is away, and this
+            // call would pause the game again.
+            if (client_state.ranked)
+                updateDisconnectState();
+        }
     }
 }
 
@@ -312,10 +364,34 @@ var updateArmyState = function (transmit) {
     _.forEach(armies, checkArmySurrender);
 }
 
+// Seconds before the soonest timeout of any away army, or null while nobody
+// is away, for the paused popup's countdown (#1367). Worked out for each send
+// and never stored, so a later broadcast or a hello can't repeat an old figure.
+function disconnectTimeLeft() {
+    var now = _.now();
+    var left = null;
+    _.forEach(armies, function (army) {
+        if (!army.disconnect)
+            return;
+        // Not rounded: the client adds this to its own clock, and a rounded
+        // figure would move that deadline by up to a second each message.
+        var seconds = secondsLeft(army, now);
+        if (left === null || seconds < left)
+            left = seconds;
+    });
+    return left;
+}
+
+// An away army's seconds before its timeout. Never negative: a reconnect can
+// arrive after the deadline but before the timer's callback has run.
+function secondsLeft(army, now) {
+    return Math.max(0, (army.disconnect.deadline - now) / 1000);
+}
+
 function updateControlState() {
     server.broadcast({
         message_type: 'control_state',
-        payload: client_state.control
+        payload: _.assign({}, client_state.control, { disconnect_time_left_s: disconnectTimeLeft() })
     });
 }
 
@@ -609,23 +685,12 @@ function tickDefeatState(check_for_resurrection) {
             alive = _.some(army.commanders, function (commander) { return !commander.dead; });
         }
         if (!alive) {
-            if (isGalacticWar() && !isAI(army)) { /* in Galactic War, when the host player is defeated we destroy all remaining subcommanders */
-                var defeatAlliedHumans = isGwCampaignHostArmy(army);
-
-                if (!isGwCampaignCoopMatch() || defeatAlliedHumans) {
-                    console.log('player died, so delete all their allies.');
-                    console.log('[GW COOP] defeatAlliedHumans=' + JSON.stringify(defeatAlliedHumans));
-                    var allies = _.filter(armies, function (target) {
-                        if (!isAlly(army, target) || target.defeated)
-                            return false;
-
-                        if (isAI(target))
-                            return true;
-
-                        return defeatAlliedHumans && target !== army && !isAI(target);
-                    });
-
-                    _.forEach(allies, defeatArmy);
+            if (isGalacticWar() && !isAI(army)) {
+                // If the player is defeated in single player GW,
+                // or if all allied human players are defeated in co-op GW,
+                // then defeat all allied AI armies as well.
+                if (!isGwCampaignCoopMatch() || !hasUndefeatedAlliedHumanArmy(army)) {
+                    defeatAlliedAiArmies(army);
                 }
             }
 
@@ -652,48 +717,42 @@ function tickDefeatState(check_for_resurrection) {
 }
 
 function watchPlayerDisconnects() {
-    function updateDisconnectPauseState() {
-        var should_be_paused = _.any(armies, function (army) {
-            if (_.all(army.players, function (player) { return player.has_surrendered; }))
-                return false;
-            return !!army.disconnectTimeout;
-        });
-        if (should_be_paused === sim.paused)
-            return;
+    // A player the disconnect timer waits for. Starting the timer (which
+    // pauses) and its expiry (which self-destructs) use the same rule.
+    function isAway(player) {
+        return !player.client.connected && !player.has_surrendered && player.army && !player.army.defeated;
+    }
 
-        /* always pause the game when someone disconnects, but don't automatically unpause unless they are playing ranked. */
-        if (should_be_paused || (!should_be_paused && client_state.ranked)) {
-            sim.paused = should_be_paused;
-            client_state.control.paused = should_be_paused;
-            updateControlState();
-        }
+    // Stops an army's timer and keeps what is left of its ranked budget.
+    function endDisconnect(army) {
+        army.rankedTimeoutRemaining = secondsLeft(army, _.now());
+        clearTimeout(army.disconnect.timer);
+        delete army.disconnect;
     }
 
     function updateArmyDisconnect(army) {
         if (army.players.length === 0)
             return;
 
-        var player_disconnected = _.any(army.players, function (player) {
-            return !player.client.connected && !player.has_surrendered && player.army && !player.army.defeated;
-        });
-
-        if (player_disconnected && !army.disconnectTimeout) {
+        if (_.any(army.players, isAway) && !army.disconnect) {
             var timeout = TEAM_DISCONNECT_TIMEOUT;
             if (client_state.ranked)
                 timeout = army.rankedTimeoutRemaining;
 
-            if (player_disconnected) {
-                army.disconnectAt = _.now();
-                army.disconnectTimeout = _.delay(function () {
-                    var team_disconnected = _.every(army.players, function (player) {
-                        return !player.client.connected && !player.has_surrendered && player.army && !player.army.defeated;
-                    });
-                    if (team_disconnected)
+            army.disconnect = {
+                deadline: _.now() + timeout * 1000,
+                timer: _.delay(function () {
+                    // The time is up: the army is no longer away, whatever
+                    // happens to it, and its ranked budget is spent.
+                    delete army.disconnect;
+                    army.rankedTimeoutRemaining = 0;
+                    if (_.every(army.players, isAway))
                         selfDestructArmy(army);
-                }, timeout * 1000);
-            }
+                    updateDisconnectState();
+                }, timeout * 1000)
+            };
 
-            updateDisconnectPauseState();
+            updateDisconnectState();
         }
     }
 
@@ -737,23 +796,22 @@ function watchPlayerDisconnects() {
         var army = player.army;
         if (!army)
             return onConnect;
-        if (!army.disconnectTimeout)
+        if (!army.disconnect)
             return onConnect;
 
-        if (army.disconnectAt) {
-            army.rankedTimeoutRemaining -= (_.now() - army.disconnectAt) / 1000;
-            army.disconnectAt = null;
-        }
-
-        clearTimeout(army.disconnectTimeout);
-        delete army.disconnectTimeout;
-
-        updateDisconnectPauseState();
+        endDisconnect(army);
+        updateDisconnectState();
 
         return onConnect;
     });
 
     return function () {
+        // A timer left running would self-destruct the army and send a
+        // control_state after this state has gone.
+        _.forEach(armies, function (army) {
+            if (army.disconnect)
+                endDisconnect(army);
+        });
         _.forEach(players, function (player) {
             if (player.client && player.client.onDisconnect)
                 player.client.onDisconnect.pop();
@@ -912,6 +970,10 @@ exports.enter = function (config) {
 
     modifyControlState({ 'malformed': malformed });
 
+    // Reset: this state is re-entered in-process on restart, so the pushes below
+    // must not accumulate onto the previous game's list.
+    eradicationModeUnitTypes = ["Commander"];
+
     if (game_options.eradication_mode) {
         //console.log("================== Loading eradication mode unit types based on game options ================");
         if (game_options.eradication_mode_sub_commanders ) {
@@ -995,6 +1057,7 @@ exports.enter = function (config) {
         control_sim: playerMsg_controlSim,
         set_sim_speed_multiplier: playerMsg_setSimSpeedMultiplier,
         surrender: playerMsg_surrender,
+        dev_delete_my_units: main.DEV_COMMANDS && playerMsg_devDeleteMyUnits,
         gw_return_to_campaign_restart: playerMsg_gwReturnToCampaignRestart,
         request_memory_files: function (msg) {
             var response = server.respond(msg);
@@ -1221,11 +1284,6 @@ exports.enter = function (config) {
                 players[sim_player.name] = local_player;
 
                 armies[sim_player.army.index].players.push(local_player);
-
-                // $$$FTS - VISION BITS TEST
-                console.log('{{svb}} F');
-                server.clients[i].setVisionBits([1, 1]);
-                server.clients[i].setControlBits([1, 1]);
             }
 
             // Initialize diplomacy
@@ -1361,6 +1419,9 @@ exports.exit = function (newState) {
 };
 
 exports.getClientState = function (client) {
+    // The hello's shared client_state.control has no countdown (it would go
+    // stale there); each client gets the figure for now in its own part.
+    var countdown = { disconnect_time_left_s: disconnectTimeLeft() };
 
     var gwCampaignPayload = {
         gw_campaign_active: isGwCampaignCoopMatch(),
@@ -1377,7 +1438,7 @@ exports.getClientState = function (client) {
         return _.assign({
             vision_bits: sim.armies.getVisionBits(client),
             game_options: game_options
-        }, gwCampaignPayload);
+        }, gwCampaignPayload, countdown);
     }
     var army = player.army;
     return _.assign({
@@ -1386,5 +1447,5 @@ exports.getClientState = function (client) {
         vision_bits: sim.armies.getVisionBits(client),
         game_options: game_options,
         commander: player.commander
-    }, gwCampaignPayload);
+    }, gwCampaignPayload, countdown);
 };

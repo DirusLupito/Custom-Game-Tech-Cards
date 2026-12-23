@@ -2,6 +2,7 @@ var console = require('console'); // temporary workaround
 var main = require('main');
 var server = require('server');
 var sim = require('sim');
+var sim_utils = require('sim_utils');
 var utils = require('utils');
 var _ = require('thirdparty/lodash');
 
@@ -73,7 +74,7 @@ function spawnUnit(army, spec, planet, position, orientation) {
 // Note: Must be called after the armies have been filled in
 function createLandingZones(config) {
     var planetConfig = config.system.planets[0];
-    var planetRadius = planetConfig.generator.radius;
+    var planetRadius = sim_utils.planetSizeRadius(planetConfig.generator);
 
     var maxZonesPerArmy = Math.min(Math.ceil(planetRadius / 300), 4);
 
